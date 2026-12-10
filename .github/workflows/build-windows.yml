@@ -1,0 +1,40 @@
+name: Build Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller==6.16.0
+
+      - name: Test optimizer
+        run: |
+          python -m unittest test_nonlinear_optimizer -v
+
+      - name: Build EXE
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir --name RouteOptimizer main.py
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: RouteOptimizer-Windows-x64
+          path: dist/RouteOptimizer/
+          if-no-files-found: error
