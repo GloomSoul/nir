@@ -211,7 +211,7 @@ class App:
     def __init__(self, root):
         self.root=root; root.title("Offline Route Optimizer 3.0"); root.geometry("1360x860"); root.minsize(1050,700)
         self.net=None; self.map_file=""; self.start=None; self.finish=None; self.zones=[]; self.routes=[]; self.events=[]; self.comparison=[]
-        self._map_draw_token=0; self._map_draw_job=None
+        self._map_draw_token=0; self._map_draw_job=None; self._map_load_token=0
         self.pick_mode=StringVar(value="start"); self.alpha=DoubleVar(value=1.0); self.zone_radius=DoubleVar(value=300); self.zone_weight=DoubleVar(value=3.0)
         self.avoid_radius=DoubleVar(value=0); self.avoid_weight=DoubleVar(value=10); self.max_distance=DoubleVar(value=0)
         self.route_count=IntVar(value=5); self.animation_delay=IntVar(value=80); self.zoom=1.0; self.pan=(0.0,0.0); self.pan_anchor=None; self.anim_job=None; self.anim_index=0
@@ -398,21 +398,75 @@ class App:
         refresh()
 
     def load_map(self):
-        p=filedialog.askopenfilename(title="Выберите локальный OSM PBF",filetypes=[("OSM PBF","*.osm.pbf *.pbf"),("Все файлы","*.*")])
-        if not p:return
+        p = filedialog.askopenfilename(
+            title="Выберите локальный OSM PBF",
+            filetypes=[("OSM PBF", "*.osm.pbf *.pbf"), ("Все файлы", "*.*")]
+        )
+        if not p:
+            return
         self._start_map_load(p)
 
+    def _prepare_map_file(self, selected_path):
+        """Проверяет выбранный PBF и, если возможно, помещает копию в Maps.
+
+        Это устраняет зависимость от временной папки Downloads/USB-накопителя:
+        после импорта программа работает с постоянным файлом в библиотеке.
+        """
+        source = os.path.abspath(os.path.expanduser(selected_path))
+        if not os.path.isfile(source):
+            raise FileNotFoundError(
+                f"Файл карты не найден:\n{source}\n\n"
+                "Возможно, карта была перемещена или удалена. "
+                "Выберите существующий файл .osm.pbf/.pbf заново."
+            )
+        if not source.lower().endswith((".pbf", ".osm.pbf")):
+            raise ValueError("Выбранный файл не имеет расширения .pbf или .osm.pbf.")
+
+        try:
+            maps_dir = self._maps_directory()
+            source_real = os.path.normcase(os.path.realpath(source))
+            maps_real = os.path.normcase(os.path.realpath(maps_dir))
+            if os.path.commonpath([source_real, maps_real]) == maps_real:
+                return source
+
+            filename = os.path.basename(source)
+            target = os.path.join(maps_dir, filename)
+            if os.path.exists(target):
+                try:
+                    if os.path.samefile(source, target):
+                        return target
+                except OSError:
+                    pass
+                stem, ext = os.path.splitext(filename)
+                target = os.path.join(maps_dir, f"{stem}_{datetime.now():%Y%m%d_%H%M%S}{ext}")
+            shutil.copy2(source, target)
+            return target
+        except OSError:
+            # Если папка приложения защищена от записи, всё равно разрешаем
+            # открыть исходный файл, не теряя возможность работы.
+            return source
+
     def _start_map_load(self, p):
-        self.status.set("Загрузка карты в фоне… окно останется доступным."); self.root.configure(cursor="watch")
-        self._load_started=time.perf_counter()
+        self._map_load_token += 1
+        token = self._map_load_token
+        self.status.set("Проверка и загрузка карты в фоне… окно останется доступным.")
+        self.root.configure(cursor="watch")
+        self._load_started = time.perf_counter()
+
         def worker():
             try:
-                net=RoadNetwork(p)
-                self.root.after(0,lambda:self._map_loaded(p,net))
+                actual_path = self._prepare_map_file(p)
+                net = RoadNetwork(actual_path)
+                self.root.after(0, lambda path=actual_path, result=net: self._map_loaded(path, result, token))
             except Exception as exc:
-                self.root.after(0,lambda err=str(exc):self._map_load_failed(err))
-        threading.Thread(target=worker,daemon=True).start()
-    def _map_loaded(self,p,net):
+                error_text = str(exc)
+                self.root.after(0, lambda err=error_text: self._map_load_failed(err, token))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _map_loaded(self, p, net, token=None):
+        if token is not None and token != self._map_load_token:
+            return
         self.net=net; self.map_file=p
         if hasattr(self, "street_combo"):
             self.street_combo["values"] = net.street_names[:10000]
@@ -422,8 +476,12 @@ class App:
         elapsed=time.perf_counter()-self._load_started
         self.log(f"PBF загружен за {elapsed:.1f} с: {net.g.number_of_nodes()} узлов, {net.g.number_of_edges()} связей, {len(net.features)} площадных объектов; названий улиц: {len(net.street_names)}; кэш: {'да' if net.cache_used else 'нет'}.")
         messagebox.showinfo("Карта загружена","Карта готова. Выберите начало и финиш щелчками.")
-    def _map_load_failed(self,error):
-        self.root.configure(cursor=""); self.log(f"Ошибка чтения PBF: {error}"); messagebox.showerror("Ошибка загрузки",error)
+    def _map_load_failed(self, error, token=None):
+        if token is not None and token != self._map_load_token:
+            return
+        self.root.configure(cursor="")
+        self.log(f"Ошибка чтения PBF: {error}")
+        messagebox.showerror("Ошибка загрузки карты", error)
     def extents(self):
         a,b,c,d=self.net.bounds; return a,b,c,d,max(.05,math.cos(math.radians((a+b)/2)))
     def project(self,lat,lon,canvas=None):
