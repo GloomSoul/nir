@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Offline Route Optimizer 3.0 — Windows 10/11, CPython 3.11.x."""
 from __future__ import annotations
-import csv, json, math, os, sys, time, threading, pickle, shutil
+import csv, json, math, os, sys, time, threading, pickle, shutil, uuid
 from nonlinear_optimizer import optimize_nonlinear, evaluate_path, generate_alternatives
 from datetime import datetime
 from tkinter import Tk, Toplevel, Canvas, StringVar, DoubleVar, IntVar, END, BOTH, LEFT, RIGHT, X, Y, W, E, N, S
@@ -324,31 +324,48 @@ class App:
             self.logbox.insert("","end",values=(event["time"],event["event"]))
         if hasattr(self,"status"): self.status.set(str(msg))
     def _maps_directory(self):
-        """Возвращает каталог карт с ASCII-путём для совместимости с libosmium.
-
-        На Windows некоторые сборки libosmium не открывают файлы из каталогов
-        с кириллицей в пути. Поэтому не храним рабочие PBF рядом с EXE в
-        Documents\Даня и подобных каталогах, а используем LocalAppData.
-        """
-        local_app_data = os.environ.get("LOCALAPPDATA")
+        """Папка импорта PBF с коротким ASCII-путём для Windows/libosmium."""
         candidates = []
-        if local_app_data:
-            candidates.append(os.path.join(local_app_data, "RouteOptimizer", "Maps"))
-        # Запасной вариант для Windows-профилей с не-ASCII именем пользователя.
+        # Сначала короткий путь без имени пользователя, кириллицы и пробелов.
+        # Это снижает риск проблем нативного libosmium с путями Windows.
         if os.name == "nt":
             candidates.append(r"C:\RouteOptimizerData\Maps")
-        # Последний переносимый вариант для систем, где LOCALAPPDATA недоступен.
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(os.path.join(local_app_data, "RouteOptimizer", "Maps"))
         candidates.append(os.path.join(os.path.expanduser("~"), "RouteOptimizer", "Maps"))
 
-        last_error = None
+        errors = []
         for folder in candidates:
             try:
                 os.makedirs(folder, exist_ok=True)
-                if os.path.isdir(folder):
-                    return os.path.abspath(folder)
+                probe = os.path.join(folder, ".write_test.tmp")
+                with open(probe, "wb") as stream:
+                    stream.write(b"ok")
+                os.remove(probe)
+                chosen = os.path.abspath(folder)
+                # Переносим старые карты из предыдущей версии библиотеки,
+                # которая хранилась в %LOCALAPPDATA%\RouteOptimizer\Maps.
+                legacy = os.path.join(local_app_data, "RouteOptimizer", "Maps") if local_app_data else None
+                if legacy and os.path.isdir(legacy) and os.path.normcase(os.path.abspath(legacy)) != os.path.normcase(chosen):
+                    for old_name in os.listdir(legacy):
+                        if not old_name.lower().endswith((".pbf", ".osm.pbf")):
+                            continue
+                        old_file = os.path.join(legacy, old_name)
+                        if not os.path.isfile(old_file):
+                            continue
+                        new_file = os.path.join(chosen, old_name)
+                        if os.path.exists(new_file):
+                            continue
+                        try:
+                            shutil.copy2(old_file, new_file)
+                        except OSError:
+                            # Не мешаем запуску: старый файл останется на месте.
+                            pass
+                return chosen
             except OSError as exc:
-                last_error = exc
-        raise OSError(f"Не удалось создать папку библиотеки карт: {last_error}")
+                errors.append(f"{folder}: {exc}")
+        raise OSError("Не удалось создать доступную папку библиотеки карт:\n" + "\n".join(errors))
 
     def map_library_dialog(self):
         win = Toplevel(self.root)
@@ -356,7 +373,7 @@ class App:
         win.geometry("760x430")
         win.transient(self.root)
         win.grab_set()
-        ttk.Label(win, text="Локальные карты OSM PBF. Файлы хранятся в локальной папке данных RouteOptimizer.", wraplength=700).pack(anchor="w", padx=12, pady=(12, 8))
+        ttk.Label(win, text="Добавляйте карты из любой папки. Программа копирует их в рабочую библиотеку с коротким путём Windows.", wraplength=700).pack(anchor="w", padx=12, pady=(12, 8))
         table = ttk.Treeview(win, columns=("name", "size", "modified"), show="headings", height=12)
         for col, title, width in (("name", "Файл карты", 360), ("size", "Размер", 110), ("modified", "Добавлена / изменена", 180)):
             table.heading(col, text=title); table.column(col, width=width, anchor="w")
@@ -427,49 +444,62 @@ class App:
         self._start_map_load(p)
 
     def _prepare_map_file(self, selected_path):
-        """Проверяет выбранный PBF и, если возможно, помещает копию в Maps.
-
-        Это устраняет зависимость от временной папки Downloads/USB-накопителя:
-        после импорта программа работает с постоянным файлом в библиотеке.
-        """
-        source = os.path.abspath(os.path.expanduser(selected_path))
+        """Импортирует PBF из любой папки в постоянную рабочую библиотеку."""
+        source = os.path.abspath(os.path.expanduser(str(selected_path)))
         if not os.path.isfile(source):
             raise FileNotFoundError(
                 f"Файл карты не найден:\n{source}\n\n"
-                "Возможно, карта была перемещена или удалена. "
                 "Выберите существующий файл .osm.pbf/.pbf заново."
             )
         if not source.lower().endswith((".pbf", ".osm.pbf")):
-            raise ValueError("Выбранный файл не имеет расширения .pbf или .osm.pbf.")
+            raise ValueError("Выбранный файл должен иметь расширение .pbf или .osm.pbf.")
+        try:
+            size = os.path.getsize(source)
+            if size < 16:
+                raise ValueError("Файл слишком маленький и не похож на полноценную OSM PBF-карту.")
+            # Читаем начало обычным Python до передачи пути нативной библиотеке.
+            with open(source, "rb") as stream:
+                header = stream.read(128)
+            if b"OSMHeader" not in header:
+                raise ValueError(
+                    "Файл выбран, но его заголовок не похож на OSM PBF. "
+                    "Возможно, это HTML-страница загрузки, ZIP или повреждённый файл."
+                )
+        except OSError as exc:
+            raise OSError(f"Не удалось прочитать выбранный файл:\n{source}\n\n{exc}") from exc
 
         maps_dir = self._maps_directory()
-        filename = os.path.basename(source)
-        # Убираем кириллицу из имени файла: libosmium в некоторых Windows-
-        # сборках также может некорректно обработать Unicode в пути.
-        if not filename.isascii():
-            suffix = ".osm.pbf" if filename.lower().endswith(".osm.pbf") else ".pbf"
-            filename = f"map_{datetime.now():%Y%m%d_%H%M%S}{suffix}"
-        target = os.path.join(maps_dir, filename)
-        source_real = os.path.normcase(os.path.realpath(source))
-        target_real = os.path.normcase(os.path.realpath(target))
-        if source_real == target_real and source.isascii():
+        # Если файл уже находится в нашей библиотеке, используем его без лишней копии.
+        try:
+            in_library = os.path.commonpath([os.path.realpath(source), os.path.realpath(maps_dir)]) == os.path.realpath(maps_dir)
+        except ValueError:
+            in_library = False
+        if in_library and source.isascii():
             return source
-        if os.path.exists(target):
+
+        suffix = ".osm.pbf" if source.lower().endswith(".osm.pbf") else ".pbf"
+        # Уникальное ASCII-имя исключает конфликт со старым/неполным файлом
+        # с тем же названием и убирает кириллицу из пути для libosmium.
+        target = os.path.join(maps_dir, f"map_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}{suffix}")
+        try:
+            shutil.copyfile(source, target)
+            shutil.copystat(source, target)
+            if not os.path.isfile(target) or os.path.getsize(target) != size:
+                raise OSError("Размер копии не совпадает с исходным файлом.")
+            with open(target, "rb") as stream:
+                copied_header = stream.read(128)
+            if copied_header != header:
+                raise OSError("Проверка копии карты не пройдена: содержимое отличается от оригинала.")
+        except OSError as exc:
             try:
-                if os.path.samefile(source, target):
-                    return target
+                if os.path.exists(target):
+                    os.remove(target)
             except OSError:
                 pass
-            stem, ext = os.path.splitext(filename)
-            target = os.path.join(maps_dir, f"{stem}_{datetime.now():%Y%m%d_%H%M%S}{ext}")
-        try:
-            shutil.copy2(source, target)
-        except OSError as exc:
             raise OSError(
-                f"Не удалось скопировать карту в рабочую папку:\n{target}\n\n{exc}"
+                f"Не удалось импортировать карту в рабочую библиотеку:\n{target}\n\n{exc}"
             ) from exc
-        if not os.path.isfile(target) or os.path.getsize(target) != os.path.getsize(source):
-            raise OSError("Копирование карты завершилось некорректно: размер файлов не совпадает.")
+        self.log(f"Карта импортирована из: {source}; рабочая копия: {target}")
         return target
 
     def _start_map_load(self, p):
@@ -538,7 +568,39 @@ class App:
             return
         self.root.configure(cursor="")
         self.log(f"Ошибка чтения PBF: {error}")
-        messagebox.showerror("Ошибка загрузки карты", error)
+        error_text = str(error)
+        lower_error = error_text.casefold()
+
+        # libosmium иногда возвращает ошибку открытия даже после того, как
+        # путь прошёл предварительную проверку (например, файл исчез между
+        # проверкой и чтением, был перемещён или оказался недоступен).
+        # В таком случае предлагаем выбрать исходный PBF ещё раз.
+        open_error = (
+            "open failed" in lower_error
+            or "cannot find the file specified" in lower_error
+            or "no such file or directory" in lower_error
+            or "не удается найти указанный файл" in lower_error
+        )
+        if open_error:
+            messagebox.showwarning(
+                "Не удалось открыть файл карты",
+                "Windows не смогла открыть сохранённый файл карты. Возможно, "
+                "он перемещён, удалён или недоступен. Выберите исходный файл "
+                ".osm.pbf/.pbf заново. Программа скопирует его в библиотеку карт.\n\n"
+                f"Последний путь:\n{error_text}"
+            )
+            replacement = filedialog.askopenfilename(
+                parent=self.root,
+                title="Найдите файл карты заново",
+                filetypes=[("OSM PBF", "*.osm.pbf *.pbf"), ("Все файлы", "*.*")]
+            )
+            if replacement:
+                self._start_map_load(replacement)
+                return
+            self.status.set("Карта не загружена. Откройте библиотеку карт и добавьте существующий PBF-файл.")
+            return
+
+        messagebox.showerror("Ошибка загрузки карты", error_text)
     def extents(self):
         a,b,c,d=self.net.bounds; return a,b,c,d,max(.05,math.cos(math.radians((a+b)/2)))
     def project(self,lat,lon,canvas=None):
