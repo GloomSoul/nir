@@ -473,6 +473,37 @@ class App:
         return target
 
     def _start_map_load(self, p):
+        """Запускает загрузку карты; восстанавливает путь, если файл перемещён.
+
+        Ранее выбранная карта могла остаться в списке/ярлыке со старым путём
+        (например, после перемещения из Downloads в Documents или на флешку).
+        Не передаём такой путь в libosmium: сначала предлагаем указать файл заново.
+        """
+        p = os.path.abspath(os.path.expanduser(str(p)))
+        if not os.path.isfile(p):
+            messagebox.showwarning(
+                "Файл карты не найден",
+                "Сохранённый путь к карте больше не существует:\n\n"
+                f"{p}\n\n"
+                "Возможно, файл перемещён или удалён. Сейчас выберите исходный "
+                "файл .osm.pbf/.pbf в новой папке."
+            )
+            replacement = filedialog.askopenfilename(
+                parent=self.root,
+                title="Найдите файл карты заново",
+                filetypes=[("OSM PBF", "*.osm.pbf *.pbf"), ("Все файлы", "*.*")]
+            )
+            if not replacement:
+                self.log("Загрузка карты отменена: файл по сохранённому пути не найден.")
+                self.status.set("Карта не загружена. Укажите существующий файл PBF.")
+                return
+            p = os.path.abspath(replacement)
+            if not os.path.isfile(p):
+                messagebox.showerror(
+                    "Файл не найден",
+                    "Выбранный файл не существует или недоступен. Проверьте путь и попробуйте ещё раз."
+                )
+                return
         self._map_load_token += 1
         token = self._map_load_token
         self.status.set("Проверка и загрузка карты в фоне… окно останется доступным.")
