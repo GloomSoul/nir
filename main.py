@@ -46,9 +46,9 @@ class OSMBuilder(osmium.SimpleHandler):
             elif t.get("waterway") in {"riverbank", "dock", "canal"}: kind = "water"
             elif t.get("landuse") in {"forest", "grass", "meadow", "farmland", "residential", "industrial", "recreation_ground", "cemetery"}: kind = t.get("landuse")
             elif t.get("leisure") in {"park", "garden", "nature_reserve", "golf_course", "playground"}: kind = t.get("leisure")
-            if kind and len(self.features) < 60000:
+            if kind and len(self.features) < 16000:
                 pts = [self.coords.get(r) for r in refs]
-                if all(pts) and len(pts) <= 2500: self.features.append((kind, pts))
+                if all(pts) and len(pts) <= 500: self.features.append((kind, pts))
         if t.get("highway") not in HIGHWAYS or t.get("access") in {"no","private"} or t.get("motor_vehicle") in {"no","private"}: return
         road_name = t.get("name") or t.get("ref")
         if road_name and len(self.street_geometries) < 50000 and len(refs) <= 5000:
@@ -121,6 +121,10 @@ class RoadNetwork:
                     except OSError:
                         pass
 
+        # Старый кэш совместим: ограничиваем только слой визуальных полигонов,
+        # не заставляя пользователя повторно разбирать большой PBF-файл.
+        self.features = [(kind, pts) for kind, pts in self.features
+                         if len(pts) <= 500][:16000]
         if not self.g.number_of_edges():
             raise ValueError("В кэше или PBF не найдены подходящие дорожные сегменты.")
         self.street_names = sorted({name for name, _ in self.street_geometries}, key=str.casefold)
@@ -141,7 +145,9 @@ class RoadNetwork:
                 for gx in range(gx0,gx1+1): self.feature_grid.setdefault((gx,gy),[]).append(fi)
         # Индекс отрисовки: дороги заранее раскладываются по географической сетке.
         # Благодаря этому при масштабировании не приходится перебирать весь граф.
-        self.render_grid_size = 64
+        # Отдельный облегчённый индекс только для изображения карты. Граф маршрутизации
+        # остаётся полным; визуальный индекс ограничен, чтобы не расходовать всю RAM.
+        self.render_grid_size = 32
         self.render_grid = {}
         self.render_segments = []
         lat0, lat1, lon0, lon1 = self.bounds
@@ -149,18 +155,27 @@ class RoadNetwork:
         self._render_lon_span = max(1e-12, lon1-lon0)
         seen = set()
         for u, v in self.g.edges():
+            if len(self.render_segments) >= 180000:
+                break
             key = (u, v) if repr(u) < repr(v) else (v, u)
             if key in seen: continue
             seen.add(key)
             idx = len(self.render_segments)
             self.render_segments.append((u, v))
             a, b = self.coords[u], self.coords[v]
-            x0 = max(0, min(63, int((min(a[1],b[1])-lon0)/self._render_lon_span*64)))
-            x1 = max(0, min(63, int((max(a[1],b[1])-lon0)/self._render_lon_span*64)))
-            y0 = max(0, min(63, int((min(a[0],b[0])-lat0)/self._render_lat_span*64)))
-            y1 = max(0, min(63, int((max(a[0],b[0])-lat0)/self._render_lat_span*64)))
-            for gy in range(y0, y1+1):
-                for gx in range(x0, x1+1): self.render_grid.setdefault((gx,gy), []).append(idx)
+            x0 = max(0, min(31, int((min(a[1],b[1])-lon0)/self._render_lon_span*32)))
+            x1 = max(0, min(31, int((max(a[1],b[1])-lon0)/self._render_lon_span*32)))
+            y0 = max(0, min(31, int((min(a[0],b[0])-lat0)/self._render_lat_span*32)))
+            y1 = max(0, min(31, int((max(a[0],b[0])-lat0)/self._render_lat_span*32)))
+            # Соседние точки обычно занимают 1–2 ячейки; длинные сегменты
+            # индексируем по центру, не размножая ссылки на десятки ячеек.
+            if (x1-x0+1)*(y1-y0+1) > 9:
+                gx=(x0+x1)//2; gy=(y0+y1)//2
+                self.render_grid.setdefault((gx,gy), []).append(idx)
+            else:
+                for gy in range(y0, y1+1):
+                    for gx in range(x0, x1+1):
+                        self.render_grid.setdefault((gx,gy), []).append(idx)
     def visible_render_segments(self, bounds):
         # bounds = (min_lat, max_lat, min_lon, max_lon)
         lat0, lat1, lon0, lon1 = self.bounds
@@ -168,8 +183,8 @@ class RoadNetwork:
         a,b = max(lat0,min(a,b)), min(lat1,max(a,b))
         c,d = max(lon0,min(c,d)), min(lon1,max(c,d))
         if a>b or c>d: return []
-        gx0=max(0,min(63,int((c-lon0)/self._render_lon_span*64))); gx1=max(0,min(63,int((d-lon0)/self._render_lon_span*64)))
-        gy0=max(0,min(63,int((a-lat0)/self._render_lat_span*64))); gy1=max(0,min(63,int((b-lat0)/self._render_lat_span*64)))
+        gx0=max(0,min(31,int((c-lon0)/self._render_lon_span*32))); gx1=max(0,min(31,int((d-lon0)/self._render_lon_span*32)))
+        gy0=max(0,min(31,int((a-lat0)/self._render_lat_span*32))); gy1=max(0,min(31,int((b-lat0)/self._render_lat_span*32)))
         ids=set()
         for gy in range(gy0,gy1+1):
             for gx in range(gx0,gx1+1): ids.update(self.render_grid.get((gx,gy),()))
@@ -244,12 +259,14 @@ class App:
         left=ttk.Frame(outer); right=ttk.Frame(outer,width=300); outer.add(left,weight=4); outer.add(right,weight=1)
         tools=ttk.Frame(left); tools.pack(fill=X,pady=(0,5))
         for label,mode in [("Выбрать начало","start"),("Выбрать финиш","finish"),("Добавить зону штрафа","zone")]: ttk.Radiobutton(tools,text=label,value=mode,variable=self.pick_mode).pack(side=LEFT,padx=4)
-        self.show_buildings=IntVar(value=1); self.show_green=IntVar(value=1); self.show_water=IntVar(value=1)
+        self.show_buildings=IntVar(value=0); self.show_green=IntVar(value=0); self.show_water=IntVar(value=1)
         ttk.Checkbutton(tools,text="Здания",variable=self.show_buildings,command=self.draw_map).pack(side=LEFT,padx=3)
         ttk.Checkbutton(tools,text="Зелень",variable=self.show_green,command=self.draw_map).pack(side=LEFT,padx=3)
         ttk.Checkbutton(tools,text="Вода",variable=self.show_water,command=self.draw_map).pack(side=LEFT,padx=3)
         self.show_street_names=IntVar(value=0)
-        ttk.Checkbutton(tools,text="Названия улиц",variable=self.show_street_names,command=self.draw_map).pack(side=LEFT,padx=3)
+        self._highlighted_street = None
+        self.street_toggle_button = ttk.Button(tools, text="Показать улицы", command=self.toggle_street_names)
+        self.street_toggle_button.pack(side=LEFT,padx=3)
         ttk.Button(tools,text="＋",width=3,command=lambda:self.zoom_at(1.5)).pack(side=RIGHT); ttk.Button(tools,text="－",width=3,command=lambda:self.zoom_at(1/1.5)).pack(side=RIGHT,padx=3); ttk.Button(tools,text="Вся карта",command=self.fit_map).pack(side=RIGHT,padx=4)
         searchbar=ttk.Frame(left); searchbar.pack(fill=X,pady=(0,5))
         ttk.Label(searchbar,text="Поиск улицы:").pack(side=LEFT,padx=(3,5))
@@ -292,19 +309,61 @@ class App:
         self.conv_canvas=Canvas(chart,bg="white",height=300,highlightthickness=0); self.conv_canvas.pack(fill=BOTH,expand=True); self.conv_canvas.bind("<Configure>",lambda e:self.draw_convergence())
         self.conv_note=ttk.Label(chart,text="График появится после расчёта нелинейного маршрута."); self.conv_note.pack(anchor=W)
     def _constraints_tab(self):
-        f=ttk.Frame(self.tab_constraints,padding=18); f.pack(fill=X,anchor=N)
-        ttk.Label(f,text="Параметры нелинейной целевой функции",font=("Segoe UI",13,"bold")).grid(row=0,column=0,columnspan=3,sticky=W,pady=(0,12))
-        self._spin(f,"Коэффициент влияния штрафов α",self.alpha,0,100,.1,1)
-        self._spin(f,"Радиус новой зоны, м",self.zone_radius,25,10000,25,2)
-        self._spin(f,"Вес новой зоны",self.zone_weight,0,100,.5,3)
-        self._spin(f,"Радиус мягкого запретного ограничения, м (0 — выкл.)",self.avoid_radius,0,10000,50,4)
-        self._spin(f,"Вес мягкого ограничения",self.avoid_weight,0,1000,1,5)
-        self._spin(f,"Максимальная длина маршрута, км (0 — без лимита)",self.max_distance,0,10000,1,6)
-        self._spin(f,"Число альтернативных вариантов (3–5)",self.route_count,3,5,1,7)
-        ttk.Button(f,text="Добавить зону в центр карты",command=self.add_zone_center).grid(row=8,column=1,sticky=W,pady=12)
-        ttk.Label(f,text="Зоны создаются кнопкой на вкладке карты и щелчком по месту. Штраф убывает нелинейно с расстоянием от центра зоны.",wraplength=900).grid(row=9,column=0,columnspan=3,sticky=W,pady=8)
-        self.zones_view=ttk.Treeview(f,columns=("radius","weight"),show="headings",height=7); self.zones_view.heading("radius",text="Радиус, м"); self.zones_view.heading("weight",text="Вес"); self.zones_view.grid(row=10,column=0,columnspan=2,sticky="nsew",pady=5)
-        ttk.Button(f,text="Удалить выбранную зону",command=self.remove_zone).grid(row=10,column=2,padx=8)
+        outer=ttk.Frame(self.tab_constraints,padding=14)
+        outer.pack(fill=BOTH,expand=True)
+        outer.columnconfigure(0,weight=3)
+        outer.columnconfigure(1,weight=2)
+        outer.rowconfigure(0,weight=1)
+
+        controls=ttk.LabelFrame(outer,text="Настройки расчёта",padding=12)
+        controls.grid(row=0,column=0,sticky="nsew",padx=(0,10))
+        help_panel=ttk.LabelFrame(outer,text="Что означают параметры",padding=12)
+        help_panel.grid(row=0,column=1,sticky="nsew")
+        ttk.Label(controls,text="Параметры нелинейной целевой функции",
+                  font=("Segoe UI",12,"bold")).grid(row=0,column=0,columnspan=3,sticky=W,pady=(0,10))
+
+        self._spin(controls,"Коэффициент влияния штрафов α",self.alpha,0,100,.1,1)
+        self._spin(controls,"Радиус новой зоны, м",self.zone_radius,25,10000,25,2)
+        self._spin(controls,"Вес новой зоны",self.zone_weight,0,100,.5,3)
+        self._spin(controls,"Радиус мягкого запретного ограничения, м (0 — выкл.)",self.avoid_radius,0,10000,50,4)
+        self._spin(controls,"Вес мягкого ограничения",self.avoid_weight,0,1000,1,5)
+        self._spin(controls,"Максимальная длина маршрута, км (0 — без лимита)",self.max_distance,0,10000,1,6)
+        self._spin(controls,"Число альтернативных вариантов (3–5)",self.route_count,3,5,1,7)
+        ttk.Button(controls,text="Добавить зону в центр карты",
+                   command=self.add_zone_center).grid(row=8,column=1,sticky=W,pady=8)
+        ttk.Label(controls,text="Зоны можно добавить на вкладке «Карта и маршруты»: выберите «Добавить зону штрафа» и щёлкните по карте.",
+                  wraplength=570,justify=LEFT).grid(row=9,column=0,columnspan=3,sticky=W,pady=5)
+        self.zones_view=ttk.Treeview(controls,columns=("radius","weight"),show="headings",height=6)
+        self.zones_view.heading("radius",text="Радиус, м")
+        self.zones_view.heading("weight",text="Вес")
+        self.zones_view.grid(row=10,column=0,columnspan=2,sticky="nsew",pady=5)
+        ttk.Button(controls,text="Удалить выбранную зону",
+                   command=self.remove_zone).grid(row=10,column=2,padx=8,sticky=N)
+        controls.columnconfigure(0,weight=1)
+
+        help_text=(
+            ("α — влияние штрафов",
+             "Умножает влияние зон на итоговую стоимость пути. 0 — зоны не влияют; чем выше значение, тем сильнее алгоритм старается обходить их."),
+            ("Радиус новой зоны",
+             "Размер области вокруг точки зоны в метрах. Внутри этого расстояния маршрут получает дополнительный штраф."),
+            ("Вес новой зоны",
+             "Сила штрафа конкретной зоны. Увеличьте вес, если участок желательно избегать; 0 отключает её влияние."),
+            ("Радиус мягкого ограничения",
+             "Расстояние вокруг опасного/нежелательного участка. При 0 ограничение выключено; за пределами радиуса его штраф не действует."),
+            ("Вес мягкого ограничения",
+             "Насколько сильно повышается стоимость пути рядом с мягким ограничением. Большое значение сильнее отталкивает маршрут."),
+            ("Максимальная длина",
+             "Ограничивает допустимую длину маршрута в километрах. 0 означает, что ограничение по длине не применяется."),
+            ("Число альтернатив",
+             "Сколько разных вариантов маршрута программа пытается показать. Большее число даёт больше выбора, но может увеличить время расчёта.")
+        )
+        for title,desc in help_text:
+            item=ttk.Frame(help_panel)
+            item.pack(fill=X,anchor=N,pady=(0,9))
+            ttk.Label(item,text=title,font=("Segoe UI",9,"bold")).pack(anchor=W)
+            ttk.Label(item,text=desc,wraplength=330,justify=LEFT).pack(anchor=W,pady=(2,0))
+        ttk.Label(help_panel,text="Подсказка: начните со значений по умолчанию. Меняйте по одному параметру и сравнивайте длину и целевую функцию маршрута.",
+                  wraplength=340,justify=LEFT).pack(anchor=W,pady=(5,0))
     def _spin(self,parent,label,var,lo,hi,step,row):
         ttk.Label(parent,text=label).grid(row=row,column=0,sticky=W,pady=5); ttk.Spinbox(parent,textvariable=var,from_=lo,to=hi,increment=step,width=14).grid(row=row,column=1,sticky=W,padx=10)
     def _log_tab(self):
@@ -741,7 +800,9 @@ class App:
         self.pan = (0.0, 0.0)
         x, y = self.project(lat, lon)
         self.pan = (self.canvas.winfo_width()/2 - x, self.canvas.winfo_height()/2 - y)
+        self._highlighted_street = (name, pts)
         self.show_street_names.set(1)
+        self._sync_street_button()
         self.draw_map()
         self.log(f"Найден участок улицы: {name}")
     def map_click(self,e):
@@ -759,7 +820,10 @@ class App:
             self.zones.append({"lat":p[0],"lon":p[1],"radius":float(self.zone_radius.get()),"weight":float(self.zone_weight.get())});self.comparison=[];self.routes=[]
             self.refresh_zones();self.log("Добавлена зона нелинейного штрафа.")
             self.status.set("Зона штрафа добавлена.")
-        self.refresh_points();self.draw_map()
+        self.refresh_points()
+        # Обновляем только динамические маркеры. Дороги и полигоны остаются
+        # на Canvas: выбор точек больше не запускает тяжёлую отрисовку карты.
+        self.refresh_map_overlays()
     def refresh_points(self):
         self.start_label.configure(text=f"Начало: {self.start[0]:.6f}, {self.start[1]:.6f}" if self.start else "Начало: не выбрано")
         self.finish_label.configure(text=f"Финиш: {self.finish[0]:.6f}, {self.finish[1]:.6f}" if self.finish else "Финиш: не выбран")
@@ -768,10 +832,10 @@ class App:
         for i,z in enumerate(self.zones):self.zones_view.insert("","end",iid=str(i),values=(z["radius"],z["weight"]))
     def add_zone_center(self):
         if not self.net:return messagebox.showwarning("Нет карты","Сначала загрузите PBF.")
-        a,b,c,d=self.net.bounds;p=((a+b)/2,(c+d)/2);self.zones.append({"lat":p[0],"lon":p[1],"radius":float(self.zone_radius.get()),"weight":float(self.zone_weight.get())});self.comparison=[];self.routes=[];self.refresh_zones();self.draw_map();self.log("Добавлена зона в центре карты.")
+        a,b,c,d=self.net.bounds;p=((a+b)/2,(c+d)/2);self.zones.append({"lat":p[0],"lon":p[1],"radius":float(self.zone_radius.get()),"weight":float(self.zone_weight.get())});self.comparison=[];self.routes=[];self.refresh_zones();self.refresh_map_overlays();self.log("Добавлена зона в центре карты.")
     def remove_zone(self):
         sel=self.zones_view.selection()
-        if sel:self.zones.pop(int(sel[0]));self.comparison=[];self.routes=[];self.refresh_zones();self.draw_map();self.log("Зона штрафа удалена.")
+        if sel:self.zones.pop(int(sel[0]));self.comparison=[];self.routes=[];self.refresh_zones();self.refresh_map_overlays();self.log("Зона штрафа удалена.")
     def settings(self):return dict(alpha=max(0,float(self.alpha.get())),avoid_radius=max(0,float(self.avoid_radius.get())),avoid_weight=max(0,float(self.avoid_weight.get())),zones=self.zones)
     def _alternatives(self,method,base,settings,count):
         limit = max(0.0, float(self.max_distance.get())) * 1000.0
@@ -867,7 +931,9 @@ class App:
         for r in self.comparison:self.alg_table.insert("","end",values=(r["algorithm"],f'{r["distance_m"]/1000:.3f}',f'{r["objective"]:.2f}',f'{r["seconds"]:.4f}',r["node_count"]))
     def select_route(self,e=None):
         sel=self.route_list.selection()
-        if sel and self.routes:self.draw_map(int(sel[0]))
+        if sel and self.routes:
+            # Меняем только толщину/выделение маршрута, не перестраивая карту.
+            self.refresh_map_overlays(int(sel[0]))
     def draw_map(self,selected=0):
         if not hasattr(self,"canvas"): return
         c=self.canvas
@@ -914,21 +980,38 @@ class App:
         view=(min(q[0] for q in corners),max(q[0] for q in corners),min(q[1] for q in corners),max(q[1] for q in corners))
         segments=self.net.visible_render_segments(view)
         features=self.net.visible_features(view)
-        # На общем обзоре уменьшаем плотность дорог; при приближении показываем детали.
-        if self.zoom < 1.5 and len(segments) > 14000:
-            stride=math.ceil(len(segments)/14000)
+        # Жёсткий бюджет объектов для плавной работы на обычных ноутбуках.
+        # При приближении лимит растёт, но никогда не становится бесконечным.
+        road_budget = 7000 if self.zoom < 1.5 else (11000 if self.zoom < 3.0 else 16000)
+        if len(segments) > road_budget:
+            stride=math.ceil(len(segments)/road_budget)
             segments=segments[::stride]
+        feature_budget = 0 if self.zoom < 1.25 else (900 if self.zoom < 2.5 else 2200)
         c.create_rectangle(0,0,w,h,fill="#f3f1e9",outline="",tags="base")
-        c.create_text(vw/2+10,vh/2+10,anchor="nw",text=f"Узлов: {self.net.g.number_of_nodes():,} • Дорог: {len(segments):,} • Объектов: {len(features):,} • {self.zoom:.2f}×",fill="#42534a",tags="map_info")
+        info_text=f"Узлов: {self.net.g.number_of_nodes():,}   Дорог: {len(segments):,}   Масштаб: {self.zoom:.1f}×"
+        info_x,info_y=vw/2+14,vh/2+14
+        c.create_rectangle(info_x-7,info_y-6,info_x+390,info_y+22,
+                           fill="#fffdf5",outline="#9aa89a",width=1,tags="map_info_bg")
+        c.create_text(info_x,info_y,anchor="nw",text=info_text,
+                      fill="#24352b",font=("Segoe UI",9,"bold"),tags="map_info")
         # Draw land cover and buildings first, roads on top. Polygon rendering is chunked too.
         palette={"building":("#d8d2c8","#c4bbae"),"water":("#a9d8ec","#79bddb"),"riverbank":("#a9d8ec","#79bddb"),"lake":("#a9d8ec","#79bddb"),"forest":("#c8dfbd","#a9c99c"),"wood":("#c8dfbd","#a9c99c"),"park":("#d7e9c8","#b7d5a8"),"garden":("#dcebcf","#bfd8b0"),"grass":("#e0ebd2","#c9ddb8"),"meadow":("#e6edcf","#d0dfb4"),"farmland":("#eee6c9","#d9cda9"),"residential":("#eee9df","#ded6c9"),"industrial":("#e8e1dc","#d3c7be"),"wetland":("#d3e6df","#b3d3c9"),"scrub":("#d9e5c9","#bfd1a8"),"heath":("#e1e7ce","#c9d4ae"),"cemetery":("#d9e5d2","#bdcfb6"),"playground":("#e8e9c7","#d4d69f"),"recreation_ground":("#dce9cc","#c2d8b2"),"nature_reserve":("#cfe2c5","#a9c99d"),"golf_course":("#d6e8c8","#b7d5a8"),"wetland":("#d3e6df","#b3d3c9")}
         def feature_enabled(kind):
             if kind=="building": return bool(self.show_buildings.get())
             if kind in {"water","riverbank","lake"}: return bool(self.show_water.get())
             return bool(self.show_green.get())
+        # Не перебираем отключённые слои. На дальнем масштабе полигоны
+        # вообще не нужны: достаточно дорожного каркаса.
+        if feature_budget <= 0:
+            features = []
+        else:
+            features = [item for item in features if feature_enabled(item[0])]
+            if len(features) > feature_budget:
+                stride=math.ceil(len(features)/feature_budget)
+                features=features[::stride]
         def draw_features(pos=0):
             if token != self._map_draw_token:return
-            stop=min(pos+220,len(features))
+            stop=min(pos+100,len(features))
             for kind,poly in features[pos:stop]:
                 if not feature_enabled(kind):continue
                 coords=[]
@@ -944,32 +1027,10 @@ class App:
         def finish_overlay():
             if token != self._map_draw_token: return
             c.delete("draw_status")
-            for i,r in enumerate(self.routes):
-                pts=[q for point in r["coords"] for q in map_project(*point)]
-                if len(pts)>=4: c.create_line(*pts,fill=COLORS[i%len(COLORS)],width=4 if i==selected else 2,tags="route")
-            for point,col,tag in [(self.start,"#16803c","A"),(self.finish,"#c62828","B")]:
-                if point:
-                    x,y=map_project(*point); c.create_oval(x-7,y-7,x+7,y+7,fill=col,outline="white",width=2,tags="marker"); c.create_text(x+12,y-10,text=tag,fill=col,font=("Segoe UI",11,"bold"),tags="marker")
-            for i,z in enumerate(self.zones):
-                x,y=map_project(z["lat"],z["lon"]); rr=max(5,min(30,z["radius"]/35)); c.create_oval(x-rr,y-rr,x+rr,y+rr,outline="#d97706",dash=(4,3),width=2,tags="zone"); c.create_text(x,y,text=f"Z{i+1}",fill="#a65a00",tags="zone")
-            # Подписи включаются отдельно и рисуются только при достаточном приближении.
-            if self.show_street_names.get() and self.zoom >= 2.2:
-                shown = 0
-                for street_name, street_pts in self.net.street_geometries[:12000]:
-                    if not street_pts:
-                        continue
-                    lat, lon = street_pts[len(street_pts)//2]
-                    sx, sy = map_project(lat, lon)
-                    if 24 <= sx <= w-24 and 24 <= sy <= h-18:
-                        c.create_text(sx, sy, text=street_name, fill="#59645b",
-                                       font=("Segoe UI", 8), tags="street_label")
-                        shown += 1
-                        if shown >= 160:
-                            break
-            c.addtag_all("map_scene")
+            self.refresh_map_overlays(selected, project=map_project, viewport=(vw, vh, w, h))
             self._map_draw_job=None
         # Рисуем небольшими порциями, чтобы Tkinter не зависал и окно не белело.
-        batch_size=1200
+        batch_size=650
         def draw_chunk(pos=0):
             if token != self._map_draw_token: return
             stop=min(pos+batch_size,len(segments))
@@ -988,6 +1049,81 @@ class App:
         def draw_roads():
             if token==self._map_draw_token: draw_chunk()
         draw_features()
+    def _sync_street_button(self):
+        if hasattr(self, "street_toggle_button"):
+            self.street_toggle_button.configure(
+                text="Скрыть улицы" if self.show_street_names.get() else "Показать улицы"
+            )
+
+    def toggle_street_names(self):
+        if not self.net:
+            return messagebox.showinfo("Нет карты", "Сначала загрузите OSM PBF.")
+        self.show_street_names.set(0 if self.show_street_names.get() else 1)
+        self._sync_street_button()
+        # Подписи — отдельный слой: переключение не перерисовывает базовую карту.
+        self.refresh_map_overlays()
+
+    def refresh_map_overlays(self, selected=0, project=None, viewport=None):
+        """Обновляет только маршрут, маркеры, зоны и подписи улиц."""
+        if not getattr(self, "net", None) or not hasattr(self, "canvas"):
+            return
+        c = self.canvas
+        if project is None:
+            project = self.project
+        if viewport is None:
+            vw=max(100,self._buffer_view_w or self.map_viewport.winfo_width())
+            vh=max(100,self._buffer_view_h or self.map_viewport.winfo_height())
+            w, h = 2*vw, 2*vh
+        else:
+            vw, vh, w, h = viewport
+        for tag in ("route", "marker", "zone", "street_label", "street_highlight"):
+            c.delete(tag)
+        for i, route in enumerate(self.routes):
+            pts=[q for point in route.get("coords", []) for q in project(*point)]
+            if len(pts)>=4:
+                c.create_line(*pts,fill=COLORS[i%len(COLORS)],width=4 if i==selected else 2,tags="route")
+        for point,col,tag in [(self.start,"#16803c","A"),(self.finish,"#c62828","B")]:
+            if point:
+                x,y=project(*point)
+                c.create_oval(x-8,y-8,x+8,y+8,fill=col,outline="white",width=2,tags="marker")
+                c.create_text(x+13,y-11,text=tag,fill=col,font=("Segoe UI",11,"bold"),tags="marker")
+        for i,z in enumerate(self.zones):
+            x,y=project(z["lat"],z["lon"])
+            # Радиус зоны масштабируется с картой и остаётся читаемым.
+            rr=max(7,min(42,float(z.get("radius",0))*self.zoom/250.0))
+            c.create_oval(x-rr,y-rr,x+rr,y+rr,outline="#d97706",fill="#f59e0b",stipple="gray25",dash=(4,3),width=2,tags="zone")
+            c.create_oval(x-5,y-5,x+5,y+5,fill="#b45309",outline="white",width=1,tags="zone")
+            c.create_text(x,y-rr-9,text=f"Штраф {i+1}",fill="#92400e",font=("Segoe UI",8,"bold"),tags="zone")
+        if self.show_street_names.get() and self.zoom >= 0.95:
+            # На карте показываем только подписи, попадающие в видимую область.
+            # Простая сетка не даёт надписям накладываться друг на друга.
+            occupied=set(); shown=0
+            streets=self.net.street_geometries
+            for street_name, street_pts in streets[:2500]:
+                if not street_pts: continue
+                if self._highlighted_street and street_name == self._highlighted_street[0]:
+                    pts=[q for point in street_pts for q in project(*point)]
+                    if len(pts)>=4:
+                        c.create_line(*pts,fill="#2563eb",width=5,capstyle="round",joinstyle="round",tags="street_highlight")
+                lat,lon=street_pts[len(street_pts)//2]
+                sx,sy=project(lat,lon)
+                # Canvas находится в 2x2 буфере, окно просмотра — центральная четверть.
+                if not (vw/2+12 <= sx <= 1.5*vw-12 and vh/2+12 <= sy <= 1.5*vh-12):
+                    continue
+                cell=(int(sx//190),int(sy//42))
+                if cell in occupied: continue
+                occupied.add(cell)
+                label=street_name.strip()
+                if not label: continue
+                width=min(220,max(42,len(label)*6.5+16))
+                c.create_rectangle(sx-width/2,sy-9,sx+width/2,sy+9,
+                                   fill="#fffdf5",outline="#cbd5c0",width=1,tags="street_label")
+                c.create_text(sx,sy,text=label,fill="#344b3b",
+                              font=("Segoe UI",9,"bold"),tags="street_label")
+                shown+=1
+                if shown>=55: break
+        self._sync_street_button()
+
     def draw_convergence(self):
         if not hasattr(self,"conv_canvas"):return
         c=self.conv_canvas;c.delete("all");w=max(300,c.winfo_width());h=max(160,c.winfo_height());pad=42
