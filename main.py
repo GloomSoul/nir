@@ -209,31 +209,30 @@ class RoadNetwork:
 
 class App:
     def __init__(self, root):
-        self.root=root; root.title("Offline Route Optimizer 3.0"); root.geometry("1360x860"); root.minsize(1050,700)
+        self.root=root; root.title("Моделирование работы нелинейного программирования в задачах поиска оптимального маршрута."); root.geometry("1360x860"); root.minsize(1050,700)
         self.net=None; self.map_file=""; self.start=None; self.finish=None; self.zones=[]; self.routes=[]; self.events=[]; self.comparison=[]
         self._map_draw_token=0; self._map_draw_job=None; self._map_load_token=0
         self.pick_mode=StringVar(value="start"); self.alpha=DoubleVar(value=1.0); self.zone_radius=DoubleVar(value=300); self.zone_weight=DoubleVar(value=3.0)
         self.avoid_radius=DoubleVar(value=0); self.avoid_weight=DoubleVar(value=10); self.max_distance=DoubleVar(value=0)
-        self.route_count=IntVar(value=5); self.animation_delay=IntVar(value=80); self.zoom=1.0; self.pan=(0.0,0.0); self.pan_anchor=None; self.anim_job=None; self.anim_index=0
+        self.route_count=IntVar(value=5); self.zoom=1.0; self.pan=(0.0,0.0); self.pan_anchor=None; self._zoom_job=None; self._calculation_running=False
         self._style(); self._build_ui(); self.log(f"Запущено на Python {sys.version.split()[0]}"); self.log("Офлайн-режим: сетевые запросы не выполняются.")
     def _style(self):
         st=ttk.Style();
         try: st.theme_use("clam")
         except Exception: pass
-        st.configure("TNotebook.Tab",padding=(16,8),font=("Segoe UI",10,"bold")); st.configure("Title.TLabel",font=("Segoe UI",16,"bold")); st.configure("Accent.TButton",font=("Segoe UI",10,"bold"),padding=7)
+        st.configure("TNotebook.Tab",padding=(16,8),font=("Segoe UI",10,"bold")); st.configure("Title.TLabel",font=("Segoe UI",12,"bold")); st.configure("Accent.TButton",font=("Segoe UI",10,"bold"),padding=7)
     def _build_ui(self):
         header=ttk.Frame(self.root,padding=(12,10)); header.pack(fill=X)
-        ttk.Label(header,text="OFFLINE ROUTE OPTIMIZER",style="Title.TLabel").pack(side=LEFT)
-        ttk.Label(header,text="3.0  •  OSM PBF  •  Python 3.11.9  •  автономная работа").pack(side=RIGHT)
+        ttk.Label(header,text="Моделирование работы нелинейного программирования в задачах поиска оптимального маршрута.",style="Title.TLabel",wraplength=1180).pack(side=LEFT)
         bar=ttk.Frame(self.root,padding=(10,0,10,8)); bar.pack(fill=X)
         ttk.Button(bar,text="Открыть карту PBF",style="Accent.TButton",command=self.load_map).pack(side=LEFT)
         ttk.Button(bar,text="Библиотека карт",command=self.map_library_dialog).pack(side=LEFT,padx=(6,0))
         self.map_label=ttk.Label(bar,text="Карта не загружена"); self.map_label.pack(side=LEFT,padx=12)
         ttk.Button(bar,text="Рассчитать маршруты",style="Accent.TButton",command=self.calculate).pack(side=RIGHT)
         self.nb=ttk.Notebook(self.root); self.nb.pack(fill=BOTH,expand=True,padx=10,pady=(0,8))
-        self.tab_map=ttk.Frame(self.nb); self.tab_alg=ttk.Frame(self.nb); self.tab_constraints=ttk.Frame(self.nb); self.tab_sim=ttk.Frame(self.nb); self.tab_log=ttk.Frame(self.nb); self.tab_report=ttk.Frame(self.nb)
-        for tab,title in [(self.tab_map,"Карта и маршруты"),(self.tab_alg,"Сравнение алгоритмов"),(self.tab_constraints,"Ограничения и штрафы"),(self.tab_sim,"Анимация"),(self.tab_log,"Журнал событий"),(self.tab_report,"Статистика и отчёты")]: self.nb.add(tab,text=title)
-        self._map_tab(); self._algorithm_tab(); self._constraints_tab(); self._simulation_tab(); self._log_tab(); self._report_tab()
+        self.tab_map=ttk.Frame(self.nb); self.tab_alg=ttk.Frame(self.nb); self.tab_constraints=ttk.Frame(self.nb); self.tab_log=ttk.Frame(self.nb); self.tab_report=ttk.Frame(self.nb)
+        for tab,title in [(self.tab_map,"Карта и маршруты"),(self.tab_alg,"Сравнение алгоритмов"),(self.tab_constraints,"Ограничения и штрафы"),(self.tab_log,"Журнал событий"),(self.tab_report,"Статистика и отчёты")]: self.nb.add(tab,text=title)
+        self._map_tab(); self._algorithm_tab(); self._constraints_tab(); self._log_tab(); self._report_tab()
         self.status=StringVar(value="Готово. Загрузите локальную OSM PBF-карту."); ttk.Label(self.root,textvariable=self.status,relief="sunken",anchor=W,padding=5).pack(fill=X,side="bottom")
     def _map_tab(self):
         outer=ttk.Panedwindow(self.tab_map,orient="horizontal"); outer.pack(fill=BOTH,expand=True,padx=8,pady=8)
@@ -246,7 +245,7 @@ class App:
         ttk.Checkbutton(tools,text="Вода",variable=self.show_water,command=self.draw_map).pack(side=LEFT,padx=3)
         self.show_street_names=IntVar(value=0)
         ttk.Checkbutton(tools,text="Названия улиц",variable=self.show_street_names,command=self.draw_map).pack(side=LEFT,padx=3)
-        ttk.Button(tools,text="＋",width=3,command=lambda:self.zoom_at(1.25)).pack(side=RIGHT); ttk.Button(tools,text="－",width=3,command=lambda:self.zoom_at(.8)).pack(side=RIGHT,padx=3); ttk.Button(tools,text="Вся карта",command=self.fit_map).pack(side=RIGHT,padx=4)
+        ttk.Button(tools,text="＋",width=3,command=lambda:self.zoom_at(1.5)).pack(side=RIGHT); ttk.Button(tools,text="－",width=3,command=lambda:self.zoom_at(1/1.5)).pack(side=RIGHT,padx=3); ttk.Button(tools,text="Вся карта",command=self.fit_map).pack(side=RIGHT,padx=4)
         searchbar=ttk.Frame(left); searchbar.pack(fill=X,pady=(0,5))
         ttk.Label(searchbar,text="Поиск улицы:").pack(side=LEFT,padx=(3,5))
         self.street_query=StringVar()
@@ -260,9 +259,9 @@ class App:
         self.canvas.bind("<B1-Motion>", self.pan_move)
         self.canvas.bind("<ButtonRelease-1>", self.pan_end)
         self.canvas.bind("<Configure>",lambda e:self.draw_map())
-        self.canvas.bind("<MouseWheel>",lambda e:self.zoom_at(1.2 if e.delta>0 else 1/1.2,e.x,e.y))
-        self.canvas.bind("<Button-4>",lambda e:self.zoom_at(1.2,e.x,e.y))
-        self.canvas.bind("<Button-5>",lambda e:self.zoom_at(1/1.2,e.x,e.y))
+        self.canvas.bind("<MouseWheel>",lambda e:self.zoom_at(1.3 if e.delta>0 else 1/1.3,e.x,e.y))
+        self.canvas.bind("<Button-4>",lambda e:self.zoom_at(1.3,e.x,e.y))
+        self.canvas.bind("<Button-5>",lambda e:self.zoom_at(1/1.3,e.x,e.y))
         self.canvas.bind("<ButtonPress-3>", lambda e: self.pan_start(e, select_on_click=False))
         self.canvas.bind("<B3-Motion>", self.pan_move)
         self.canvas.bind("<ButtonRelease-3>", self.pan_end)
@@ -299,15 +298,6 @@ class App:
         ttk.Button(f,text="Удалить выбранную зону",command=self.remove_zone).grid(row=10,column=2,padx=8)
     def _spin(self,parent,label,var,lo,hi,step,row):
         ttk.Label(parent,text=label).grid(row=row,column=0,sticky=W,pady=5); ttk.Spinbox(parent,textvariable=var,from_=lo,to=hi,increment=step,width=14).grid(row=row,column=1,sticky=W,padx=10)
-    def _simulation_tab(self):
-        f=ttk.Frame(self.tab_sim,padding=12); f.pack(fill=X)
-        ttk.Label(f,text="Псевдо-реальное движение маркера по выбранному маршруту.").pack(anchor=W)
-        row=ttk.Frame(f); row.pack(fill=X,pady=8)
-        ttk.Label(row,text="Интервал кадра, мс:").pack(side=LEFT); ttk.Spinbox(row,from_=20,to=1000,increment=20,textvariable=self.animation_delay,width=8).pack(side=LEFT,padx=6)
-        ttk.Button(row,text="Старт",command=self.start_animation).pack(side=LEFT,padx=4); ttk.Button(row,text="Пауза / стоп",command=self.stop_animation).pack(side=LEFT,padx=4)
-        self.sim_progress=ttk.Progressbar(f,mode="determinate",maximum=100); self.sim_progress.pack(fill=X,pady=8)
-        self.sim_label=ttk.Label(f,text="Ожидание маршрута."); self.sim_label.pack(anchor=W)
-        self.sim_canvas=Canvas(self.tab_sim,bg="#f4f6f4",height=430,highlightthickness=0); self.sim_canvas.pack(fill=BOTH,expand=True,padx=12,pady=8)
     def _log_tab(self):
         f=ttk.Frame(self.tab_log,padding=8); f.pack(fill=BOTH,expand=True)
         row=ttk.Frame(f); row.pack(fill=X); ttk.Button(row,text="Сохранить журнал CSV",command=self.export_log).pack(side=LEFT); ttk.Button(row,text="Очистить отображение",command=self.clear_log_view).pack(side=LEFT,padx=5)
@@ -559,7 +549,7 @@ class App:
             self.street_combo["values"] = net.street_names[:10000]
         cache_note = " • кэш" if getattr(net, "cache_used", False) else ""
         self.map_label.configure(text=f"{os.path.basename(p)} • {net.g.number_of_nodes():,} узлов • {len(net.features):,} объектов{cache_note}")
-        self.start=self.finish=None; self.routes=[]; self.zoom=1; self.pan=(0,0); self.refresh_points(); self.draw_map(); self.root.configure(cursor="")
+        self.start=self.finish=None; self.routes=[]; self.comparison=[]; self.zoom=1; self.pan=(0,0); self.refresh_points(); self.draw_map(); self.root.configure(cursor="")
         elapsed=time.perf_counter()-self._load_started
         self.log(f"PBF загружен за {elapsed:.1f} с: {net.g.number_of_nodes()} узлов, {net.g.number_of_edges()} связей, {len(net.features)} площадных объектов; названий улиц: {len(net.street_names)}; кэш: {'да' if net.cache_used else 'нет'}.")
         messagebox.showinfo("Карта загружена","Карта готова. Выберите начало и финиш щелчками.")
@@ -613,8 +603,19 @@ class App:
         return a+(h-oy-by)/sc,(bx-ox)/sc/cl+x0/cl
     def zoom_at(self,factor,x=None,y=None):
         if not self.net:return
-        w,h=self.canvas.winfo_width(),self.canvas.winfo_height(); x=w/2 if x is None else x; y=h/2 if y is None else y; old=self.zoom; new=max(.15,min(40,old*factor)); px,py=self.pan
-        self.pan=(x-w/2-(x-w/2-px)*new/old,y-h/2-(y-h/2-py)*new/old); self.zoom=new; self.draw_map()
+        w,h=self.canvas.winfo_width(),self.canvas.winfo_height()
+        x=w/2 if x is None else x; y=h/2 if y is None else y
+        old=self.zoom; new=max(.12,min(100.0,old*factor)); px,py=self.pan
+        self.pan=(x-w/2-(x-w/2-px)*new/old,y-h/2-(y-h/2-py)*new/old)
+        self.zoom=new
+        # Wheel events are coalesced: redraw once after the user stops zooming.
+        if self._zoom_job is not None:
+            try:self.root.after_cancel(self._zoom_job)
+            except Exception:pass
+        self._zoom_job=self.root.after(110,self._finish_zoom)
+    def _finish_zoom(self):
+        self._zoom_job=None
+        self.draw_map()
     def pan_start(self, e, select_on_click=True):
         # Не считаем нажатие щелчком до отпускания: это позволяет отличить
         # выбор точки от перетаскивания даже при медленном движении мыши.
@@ -631,9 +632,15 @@ class App:
         if not anchor["moved"] and (dx * dx + dy * dy) < 36:
             return
         anchor["moved"] = True
-        px, py = anchor["pan"]
-        self.pan = (px + dx, py + dy)
-        self.draw_map()
+        prev_x = anchor.get("last_x", anchor["x"])
+        prev_y = anchor.get("last_y", anchor["y"])
+        step_x, step_y = e.x - prev_x, e.y - prev_y
+        anchor["last_x"], anchor["last_y"] = e.x, e.y
+        px, py = self.pan
+        self.pan = (px + step_x, py + step_y)
+        # Перемещаем уже готовые элементы Canvas. Полная перерисовка
+        # во время каждого события мыши была основной причиной рывков.
+        self.canvas.move("all", step_x, step_y)
 
     def pan_end(self, e):
         anchor = self.pan_anchor
@@ -644,6 +651,8 @@ class App:
         dragged = anchor["moved"] or (dx * dx + dy * dy) >= 36
         if not dragged and anchor["select"]:
             self.map_click(e)
+        elif dragged and self._map_draw_job is not None:
+            self.draw_map()
 
     def fit_map(self):self.zoom=1;self.pan=(0,0);self.draw_map()
     def search_street(self):
@@ -670,15 +679,15 @@ class App:
         if not self.net:return
         p=self.unproject(e.x,e.y); mode=self.pick_mode.get()
         if mode=="start":
-            self.start=p;self.pick_mode.set("finish")
+            self.start=p;self.comparison=[];self.routes=[];self.pick_mode.set("finish")
             self.log("Начальная точка выбрана на карте.")
             self.status.set("Начальная точка установлена. Теперь выберите финиш.")
         elif mode=="finish":
-            self.finish=p
+            self.finish=p;self.comparison=[];self.routes=[]
             self.log("Конечная точка выбрана на карте.")
             self.status.set("Начальная и конечная точки установлены. Можно рассчитывать маршрут.")
         else:
-            self.zones.append({"lat":p[0],"lon":p[1],"radius":float(self.zone_radius.get()),"weight":float(self.zone_weight.get())})
+            self.zones.append({"lat":p[0],"lon":p[1],"radius":float(self.zone_radius.get()),"weight":float(self.zone_weight.get())});self.comparison=[];self.routes=[]
             self.refresh_zones();self.log("Добавлена зона нелинейного штрафа.")
             self.status.set("Зона штрафа добавлена.")
         self.refresh_points();self.draw_map()
@@ -690,10 +699,10 @@ class App:
         for i,z in enumerate(self.zones):self.zones_view.insert("","end",iid=str(i),values=(z["radius"],z["weight"]))
     def add_zone_center(self):
         if not self.net:return messagebox.showwarning("Нет карты","Сначала загрузите PBF.")
-        a,b,c,d=self.net.bounds;p=((a+b)/2,(c+d)/2);self.zones.append({"lat":p[0],"lon":p[1],"radius":float(self.zone_radius.get()),"weight":float(self.zone_weight.get())});self.refresh_zones();self.draw_map();self.log("Добавлена зона в центре карты.")
+        a,b,c,d=self.net.bounds;p=((a+b)/2,(c+d)/2);self.zones.append({"lat":p[0],"lon":p[1],"radius":float(self.zone_radius.get()),"weight":float(self.zone_weight.get())});self.comparison=[];self.routes=[];self.refresh_zones();self.draw_map();self.log("Добавлена зона в центре карты.")
     def remove_zone(self):
         sel=self.zones_view.selection()
-        if sel:self.zones.pop(int(sel[0]));self.refresh_zones();self.draw_map();self.log("Зона штрафа удалена.")
+        if sel:self.zones.pop(int(sel[0]));self.comparison=[];self.routes=[];self.refresh_zones();self.draw_map();self.log("Зона штрафа удалена.")
     def settings(self):return dict(alpha=max(0,float(self.alpha.get())),avoid_radius=max(0,float(self.avoid_radius.get())),avoid_weight=max(0,float(self.avoid_weight.get())),zones=self.zones)
     def _alternatives(self,method,base,settings,count):
         limit = max(0.0, float(self.max_distance.get())) * 1000.0
@@ -701,44 +710,87 @@ class App:
             self.net, self.start, self.finish, settings["zones"], settings["alpha"],
             settings["avoid_radius"], settings["avoid_weight"], count, limit)
     def calculate(self):
-        if not self.net or not self.start or not self.finish:return messagebox.showwarning("Не хватает данных","Загрузите карту и выберите начальную и конечную точки.")
-        try:
-            self.root.configure(cursor="watch");self.root.update_idletasks();s=self.settings();count=int(self.route_count.get());t0=time.perf_counter()
-            # All three methods are compared with the same nonlinear objective F=L+alpha*Q^2/L_ref.
-            t_alg=time.perf_counter(); d=self.net.find(self.start,self.finish,"dijkstra"); d_time=time.perf_counter()-t_alg
-            d.update(evaluate_path(self.net,d["nodes"],s["zones"],s["alpha"],s["avoid_radius"],s["avoid_weight"]))
-            t_alg=time.perf_counter(); a=self.net.find(self.start,self.finish,"astar"); a_time=time.perf_counter()-t_alg
-            a.update(evaluate_path(self.net,a["nodes"],s["zones"],s["alpha"],s["avoid_radius"],s["avoid_weight"]))
-            t_nl=time.perf_counter()
-            nonlinear, history, fw_gaps = optimize_nonlinear(
-                self.net, self.start, self.finish, s["zones"], s["alpha"],
-                s["avoid_radius"], s["avoid_weight"], max_iterations=80)
-            nl_time=time.perf_counter()-t_nl
-            limit=float(self.max_distance.get())*1000.0 if self.max_distance.get()>0 else 0.0
-            alts=self._alternatives("nonlinear",nonlinear,s,count)
-            # Keep the best complete path returned by Frank-Wolfe among the candidates.
-            if limit <= 0 or nonlinear["distance_m"] <= limit:
-                best_metrics=evaluate_path(self.net,nonlinear["nodes"],s["zones"],s["alpha"],s["avoid_radius"],s["avoid_weight"])
-                best_candidate={**nonlinear,**best_metrics,"method":"nonlinear_fw_route"}
-                if not any(tuple(r["nodes"])==tuple(best_candidate["nodes"]) for r in alts):alts.append(best_candidate)
-            alts.sort(key=lambda r:(r["objective"],r["distance_m"]))
-            alts=alts[:count]
-            if not alts:
-                raise ValueError("Не найдено допустимых альтернатив с заданным ограничением длины.")
-            elapsed=time.perf_counter()-t0
-            self.routes=alts;self.convergence=history;self.fw_gaps=fw_gaps;self.nonlinear_diagnostics={k:nonlinear.get(k) for k in ("iterations","relaxation_objective","frank_wolfe_gap","converged","exposure","model")}
-            self.comparison=[]
-            for label,r,seconds in [("Дейкстра (кратчайший путь)",d,d_time),("A* (кратчайший путь)",a,a_time),("Нелинейная оптимизация",nonlinear,nl_time)]:self.comparison.append({"algorithm":label,"distance_m":r["distance_m"],"objective":r["objective"],"seconds":seconds,"node_count":r["node_count"]})
-            self.refresh_results();self.draw_map();self.draw_convergence();self.refresh_report(elapsed);self.log(f"Расчёт завершён: {len(alts)} альтернатив; сравнение 3 алгоритмов; {elapsed:.3f} с.")
-            self.conv_note.configure(text=f"Frank–Wolfe: {len(history)-1} итераций • gap: {nonlinear.get('frank_wolfe_gap', 0):.6g} • релаксация: {nonlinear.get('relaxation_objective', 0):.2f} • {'критерий выполнен' if nonlinear.get('converged') else 'лимит итераций'}")
-        except (nx.NetworkXNoPath,nx.NodeNotFound):messagebox.showerror("Маршрут не найден","Между выбранными точками нет пути.");self.log("Маршрут не найден.")
-        except Exception as e:messagebox.showerror("Ошибка расчёта",str(e));self.log(f"Ошибка расчёта: {e}")
-        finally:self.root.configure(cursor="")
+        if self._calculation_running:
+            return
+        if not self.net or not self.start or not self.finish:
+            return messagebox.showwarning("Не хватает данных","Загрузите карту и выберите начальную и конечную точки.")
+        self._calculation_running=True
+        self.root.configure(cursor="watch")
+        self.status.set("Выполняются расчёты Дейкстры, A* и нелинейной оптимизации…")
+        self._calc_started=time.perf_counter()
+        net=self.net; start_point=tuple(self.start); finish_point=tuple(self.finish)
+        settings=self.settings(); settings["zones"]=[dict(z) for z in settings["zones"]]; count=int(self.route_count.get())
+        limit=max(0.0,float(self.max_distance.get()))*1000.0
+        def worker():
+            try:
+                t0=time.perf_counter()
+                t=time.perf_counter(); d=net.find(start_point,finish_point,"dijkstra"); d_time=time.perf_counter()-t
+                d.update(evaluate_path(net,d["nodes"],settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"]))
+                t=time.perf_counter(); a=net.find(start_point,finish_point,"astar"); a_time=time.perf_counter()-t
+                a.update(evaluate_path(net,a["nodes"],settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"]))
+                t=time.perf_counter()
+                nonlinear,history,fw_gaps=optimize_nonlinear(net,start_point,finish_point,settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"],max_iterations=80)
+                nl_time=time.perf_counter()-t
+                alts=generate_alternatives(net,start_point,finish_point,settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"],count,limit)
+                if limit<=0 or nonlinear["distance_m"]<=limit:
+                    best_metrics=evaluate_path(net,nonlinear["nodes"],settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"])
+                    candidate={**nonlinear,**best_metrics,"method":"nonlinear_fw_route"}
+                    if not any(tuple(r["nodes"])==tuple(candidate["nodes"]) for r in alts):alts.append(candidate)
+                alts.sort(key=lambda r:(r["objective"],r["distance_m"]))
+                alts=alts[:count]
+                # Даже если ограничение длины отфильтровало все альтернативы,
+                # таблица сравнения трёх алгоритмов должна быть доступна.
+                comparison=[]
+                for label,r,seconds in [("Дейкстра (кратчайший путь)",d,d_time),("A* (кратчайший путь)",a,a_time),("Нелинейная оптимизация",nonlinear,nl_time)]:
+                    comparison.append({"algorithm":label,"distance_m":r["distance_m"],"objective":r["objective"],"seconds":seconds,"node_count":r["node_count"]})
+                payload={"routes":alts,"comparison":comparison,"convergence":history,"fw_gaps":fw_gaps,
+                         "nonlinear":{k:nonlinear.get(k) for k in ("iterations","relaxation_objective","frank_wolfe_gap","converged","exposure","model")},
+                         "elapsed":time.perf_counter()-t0}
+                self.root.after(0,lambda result=payload:self._calculation_done(result))
+            except Exception as exc:
+                error=str(exc)
+                self.root.after(0,lambda err=error:self._calculation_failed(err))
+        threading.Thread(target=worker,daemon=True,name="RouteCalculation").start()
+
+    def _calculation_done(self,result):
+        self._calculation_running=False
+        self.root.configure(cursor="")
+        self.routes=result["routes"]; self.comparison=result["comparison"]
+        self.convergence=result["convergence"]; self.fw_gaps=result["fw_gaps"]
+        self.nonlinear_diagnostics=result["nonlinear"]
+        self.refresh_results(); self.draw_map(); self.draw_convergence()
+        self.refresh_report(result["elapsed"])
+        self.conv_note.configure(text=f"Frank–Wolfe: {len(self.convergence)-1} итераций • gap: {self.nonlinear_diagnostics.get('frank_wolfe_gap',0):.6g} • релаксация: {self.nonlinear_diagnostics.get('relaxation_objective',0):.2f} • {'критерий выполнен' if self.nonlinear_diagnostics.get('converged') else 'лимит итераций'}")
+        self.status.set("Расчёт завершён. Сравнение трёх алгоритмов обновлено.")
+        self.log(f"Расчёт завершён: {len(self.routes)} альтернатив; сравнение 3 алгоритмов; {result['elapsed']:.3f} с.")
+        if getattr(self,"_open_comparison_after_calc",False):
+            self._open_comparison_after_calc=False
+            self._show_comparison()
+
+    def _calculation_failed(self,error):
+        self._calculation_running=False; self.root.configure(cursor="")
+        self.status.set("Не удалось завершить расчёт.")
+        self.log(f"Ошибка расчёта: {error}")
+        messagebox.showerror("Ошибка расчёта",error)
+
     def compare_algorithms(self):
-        if not self.routes:return messagebox.showinfo("Нет результатов","Сначала рассчитайте маршрут.")
+        # Каждый запуск сравнения пересчитывает все методы на текущих точках
+        # и настройках, а не показывает устаревшие результаты предыдущего запуска.
+        if self._calculation_running:
+            self._open_comparison_after_calc=True
+            self.status.set("Сравнение откроется после завершения расчётов…")
+            return
+        if not self.net or not self.start or not self.finish:
+            return messagebox.showwarning("Не хватает данных","Сначала загрузите карту и выберите начало и финиш.")
+        self._open_comparison_after_calc=True
+        self.calculate()
+
+    def _show_comparison(self):
         for i in self.alg_table.get_children():self.alg_table.delete(i)
-        for r in self.comparison:self.alg_table.insert("","end",values=(r["algorithm"],f'{r["distance_m"]/1000:.3f}',f'{r["objective"]:.2f}',f'{r["seconds"]:.4f}',r["node_count"]))
-        self.nb.select(self.tab_alg);self.log("Открыто сравнение алгоритмов.")
+        for r in self.comparison:
+            self.alg_table.insert("","end",values=(r["algorithm"],f'{r["distance_m"]/1000:.3f}',f'{r["objective"]:.2f}',f'{r["seconds"]:.4f}',r["node_count"]))
+        self.nb.select(self.tab_alg)
+        self.log("Показано сравнение Дейкстры, A* и нелинейной оптимизации.")
     def refresh_results(self):
         for i in self.route_list.get_children():self.route_list.delete(i)
         for i,r in enumerate(self.routes):self.route_list.insert("","end",iid=str(i),values=(f'{r["distance_m"]/1000:.3f}',f'{r["objective"]:.2f}'))
@@ -761,13 +813,25 @@ class App:
             c.create_text(max(100,c.winfo_width()//2),max(80,c.winfo_height()//2),text="Загрузите локальный файл OSM PBF",fill="#68756b",font=("Segoe UI",14)); return
         # Получаем географические границы видимой части холста.
         w=max(100,c.winfo_width()); h=max(100,c.winfo_height())
+        # Кэшируем преобразование координат один раз на кадр: раньше
+        # project() повторно вычислял географические границы и масштаб
+        # для каждой вершины каждой дороги и каждого полигона.
+        a,b,lo,hi,cl=self.extents()
+        x0,x1=lo*cl,hi*cl; dx=max(1e-12,x1-x0); dy=max(1e-12,b-a)
+        pad=24; scale=min((w-2*pad)/dx,(h-2*pad)/dy)
+        ox=(w-dx*scale)/2; oy=(h-dy*scale)/2
+        zoom=self.zoom; pan_x,pan_y=self.pan
+        def map_project(lat,lon):
+            bx=ox+(lon*cl-x0)*scale
+            by=h-(oy+(lat-a)*scale)
+            return w/2+(bx-w/2)*zoom+pan_x, h/2+(by-h/2)*zoom+pan_y
         corners=[self.unproject(0,0),self.unproject(w,0),self.unproject(0,h),self.unproject(w,h)]
         view=(min(q[0] for q in corners),max(q[0] for q in corners),min(q[1] for q in corners),max(q[1] for q in corners))
         segments=self.net.visible_render_segments(view)
         features=self.net.visible_features(view)
         # На общем обзоре уменьшаем плотность дорог; при приближении показываем детали.
-        if self.zoom < 1.5 and len(segments) > 22000:
-            stride=math.ceil(len(segments)/22000)
+        if self.zoom < 1.5 and len(segments) > 14000:
+            stride=math.ceil(len(segments)/14000)
             segments=segments[::stride]
         c.create_rectangle(0,0,w,h,fill="#f3f1e9",outline="",tags="base")
         c.create_text(10,10,anchor="nw",text=f"Узлов: {self.net.g.number_of_nodes():,} • Дорог: {len(segments):,} • Объектов: {len(features):,} • {self.zoom:.2f}×",fill="#42534a",tags="map_info")
@@ -779,30 +843,30 @@ class App:
             return bool(self.show_green.get())
         def draw_features(pos=0):
             if token != self._map_draw_token:return
-            stop=min(pos+100,len(features))
+            stop=min(pos+220,len(features))
             for kind,poly in features[pos:stop]:
                 if not feature_enabled(kind):continue
                 coords=[]
                 for lat,lon in poly:
-                    x,y=self.project(lat,lon)
+                    x,y=map_project(lat,lon)
                     coords.extend((x,y))
                 if len(coords)>=6:
                     fill,outline=palette.get(kind,("#e2e6dc","#cbd2c5"))
                     c.create_polygon(*coords,fill=fill,outline=outline,width=1,tags="land_feature")
-            if stop<len(features):self._map_draw_job=self.root.after(1,lambda:draw_features(stop))
+            if stop<len(features):self._map_draw_job=self.root.after(3,lambda:draw_features(stop))
             else:draw_roads()
         c.create_text(w-12,10,anchor="ne",text="Отрисовка карты…",fill="#65756a",tags="draw_status")
         def finish_overlay():
             if token != self._map_draw_token: return
             c.delete("draw_status")
             for i,r in enumerate(self.routes):
-                pts=[q for point in r["coords"] for q in self.project(*point)]
+                pts=[q for point in r["coords"] for q in map_project(*point)]
                 if len(pts)>=4: c.create_line(*pts,fill=COLORS[i%len(COLORS)],width=4 if i==selected else 2,tags="route")
             for point,col,tag in [(self.start,"#16803c","A"),(self.finish,"#c62828","B")]:
                 if point:
-                    x,y=self.project(*point); c.create_oval(x-7,y-7,x+7,y+7,fill=col,outline="white",width=2,tags="marker"); c.create_text(x+12,y-10,text=tag,fill=col,font=("Segoe UI",11,"bold"),tags="marker")
+                    x,y=map_project(*point); c.create_oval(x-7,y-7,x+7,y+7,fill=col,outline="white",width=2,tags="marker"); c.create_text(x+12,y-10,text=tag,fill=col,font=("Segoe UI",11,"bold"),tags="marker")
             for i,z in enumerate(self.zones):
-                x,y=self.project(z["lat"],z["lon"]); rr=max(5,min(30,z["radius"]/35)); c.create_oval(x-rr,y-rr,x+rr,y+rr,outline="#d97706",dash=(4,3),width=2,tags="zone"); c.create_text(x,y,text=f"Z{i+1}",fill="#a65a00",tags="zone")
+                x,y=map_project(z["lat"],z["lon"]); rr=max(5,min(30,z["radius"]/35)); c.create_oval(x-rr,y-rr,x+rr,y+rr,outline="#d97706",dash=(4,3),width=2,tags="zone"); c.create_text(x,y,text=f"Z{i+1}",fill="#a65a00",tags="zone")
             # Подписи включаются отдельно и рисуются только при достаточном приближении.
             if self.show_street_names.get() and self.zoom >= 2.2:
                 shown = 0
@@ -810,21 +874,22 @@ class App:
                     if not street_pts:
                         continue
                     lat, lon = street_pts[len(street_pts)//2]
-                    sx, sy = self.project(lat, lon)
+                    sx, sy = map_project(lat, lon)
                     if 24 <= sx <= w-24 and 24 <= sy <= h-18:
                         c.create_text(sx, sy, text=street_name, fill="#59645b",
                                        font=("Segoe UI", 8), tags="street_label")
                         shown += 1
                         if shown >= 160:
                             break
+            c.addtag_all("map_scene")
             self._map_draw_job=None
         # Рисуем небольшими порциями, чтобы Tkinter не зависал и окно не белело.
-        batch_size=450
+        batch_size=1200
         def draw_chunk(pos=0):
             if token != self._map_draw_token: return
             stop=min(pos+batch_size,len(segments))
             for u,v in segments[pos:stop]:
-                x1,y1=self.project(*self.net.coords[u]); x2,y2=self.project(*self.net.coords[v])
+                x1,y1=map_project(*self.net.coords[u]); x2,y2=map_project(*self.net.coords[v])
                 # Отсекаем линии далеко за экраном.
                 if max(x1,x2)<-20 or min(x1,x2)>w+20 or max(y1,y2)<-20 or min(y1,y2)>h+20: continue
                 kind=self.net.g[u][v].get("highway","road")
@@ -833,7 +898,7 @@ class App:
                 else: color,width="#ffffff",1.0
                 c.create_line(x1,y1,x2,y2,fill=color,width=width,tags="road")
             if stop < len(segments):
-                self._map_draw_job=self.root.after(1,lambda:draw_chunk(stop))
+                self._map_draw_job=self.root.after(3,lambda:draw_chunk(stop))
             else: finish_overlay()
         def draw_roads():
             if token==self._map_draw_token: draw_chunk()
@@ -850,26 +915,6 @@ class App:
         c.create_text(pad,12,anchor="w",text=f"Целевая функция: {hi:.2f} → {lo:.2f}",fill="#34495e")
         for i in range(len(vals)):c.create_oval(pts[2*i]-3,pts[2*i+1]-3,pts[2*i]+3,pts[2*i+1]+3,fill="#1976d2",outline="")
         c.create_text(w/2,h-8,text="Номер итерации",fill="#555")
-    def start_animation(self):
-        if not self.routes:return messagebox.showinfo("Нет маршрута","Сначала рассчитайте маршрут.")
-        self.stop_animation();self.anim_index=0;self.nb.select(self.tab_sim);self._animate_step()
-    def stop_animation(self):
-        if self.anim_job:self.root.after_cancel(self.anim_job);self.anim_job=None
-    def _animate_step(self):
-        if not self.routes:return
-        route=self.routes[0];coords=route["coords"];n=len(coords)
-        if self.anim_index>=n:self.anim_index=0
-        self.sim_canvas.delete("all");w=max(100,self.sim_canvas.winfo_width());h=max(100,self.sim_canvas.winfo_height())
-        # Fit the route in the animation panel independently of the main map zoom.
-        lats=[p[0] for p in coords];lons=[p[1] for p in coords];cl=max(.05,math.cos(math.radians(sum(lats)/len(lats))));xs=[x*cl for x in lons];ys=lats;dx=max(1e-9,max(xs)-min(xs));dy=max(1e-9,max(ys)-min(ys));sc=min((w-50)/dx,(h-50)/dy)
-        pts=[]
-        for x,y in zip(xs,ys):pts.extend((25+(x-min(xs))*sc,h-25-(y-min(ys))*sc))
-        if len(pts)>=4:self.sim_canvas.create_line(*pts,fill="#1976d2",width=3)
-        x,y=pts[2*self.anim_index],pts[2*self.anim_index+1];self.sim_canvas.create_oval(x-8,y-8,x+8,y+8,fill="#e74c3c",outline="white",width=2)
-        pct=100*self.anim_index/max(1,n-1);self.sim_progress["value"]=pct;self.sim_label.configure(text=f"Точка {self.anim_index+1} из {n} • пройдено примерно {pct:.1f}%")
-        self.anim_index+=1
-        if self.anim_index<n:self.anim_job=self.root.after(max(20,int(self.animation_delay.get())),self._animate_step)
-        else:self.anim_job=None;self.log("Анимация движения по маршруту завершена.")
     def refresh_report(self,elapsed=None):
         for i in self.report_text.get_children():self.report_text.delete(i)
         rows=[("Файл карты",os.path.basename(self.map_file)),("Узлы дорожного графа",f"{self.net.g.number_of_nodes():,}"), ("Направленные связи",f"{self.net.g.number_of_edges():,}"),("Число зон штрафа",str(len(self.zones))),("Найдено альтернатив",str(len(self.routes))),("Коэффициент α",str(self.alpha.get())),("Мягкое ограничение, радиус",f"{self.avoid_radius.get():.0f} м"),("Событий в журнале",str(len(self.events)))]
@@ -942,7 +987,7 @@ class App:
         styles=getSampleStyleSheet();font="Helvetica";font_path=os.path.join(os.environ.get("WINDIR","C:\\Windows"),"Fonts","arial.ttf")
         if os.path.exists(font_path):pdfmetrics.registerFont(TTFont("ArialLocal",font_path));font="ArialLocal"
         styles["Title"].fontName=font;styles["Normal"].fontName=font
-        doc=SimpleDocTemplate(p,pagesize=A4);story=[Paragraph("Отчёт — Offline Route Optimizer 3.0",styles["Title"]),Spacer(1,12),Paragraph(f"Дата: {datetime.now():%d.%m.%Y %H:%M:%S}",styles["Normal"]),Paragraph(f"Карта: {os.path.basename(self.map_file) or 'не загружена'}",styles["Normal"]),Spacer(1,10)]
+        doc=SimpleDocTemplate(p,pagesize=A4);story=[Paragraph("Отчёт — Моделирование работы нелинейного программирования в задачах поиска оптимального маршрута",styles["Title"]),Spacer(1,12),Paragraph(f"Дата: {datetime.now():%d.%m.%Y %H:%M:%S}",styles["Normal"]),Paragraph(f"Карта: {os.path.basename(self.map_file) or 'не загружена'}",styles["Normal"]),Spacer(1,10)]
         data=[["№","Метод","Длина, км","Целевая функция","Узлы"]]
         for i,r in enumerate(self.routes,1):data.append([str(i),r["method"],f'{r["distance_m"]/1000:.3f}',f'{r["objective"]:.2f}',str(r["node_count"])])
         if len(data)==1:data.append(["—","Нет рассчитанных маршрутов","—","—","—"])
