@@ -215,6 +215,11 @@ class App:
         self.pick_mode=StringVar(value="start"); self.alpha=DoubleVar(value=1.0); self.zone_radius=DoubleVar(value=300); self.zone_weight=DoubleVar(value=3.0)
         self.avoid_radius=DoubleVar(value=0); self.avoid_weight=DoubleVar(value=10); self.max_distance=DoubleVar(value=0)
         self.route_count=IntVar(value=5); self.zoom=1.0; self.pan=(0.0,0.0); self.pan_anchor=None; self._zoom_job=None; self._calculation_running=False
+        # Буферный холст вдвое больше окна просмотра: при перетаскивании
+        # перемещается целое окно Canvas, а не тысячи отдельных объектов.
+        self._buffer_view_w=0; self._buffer_view_h=0
+        self._surface_left=0; self._surface_top=0
+        self._viewport_resize_job=None
         self._style(); self._build_ui(); self.log(f"Запущено на Python {sys.version.split()[0]}"); self.log("Офлайн-режим: сетевые запросы не выполняются.")
     def _style(self):
         st=ttk.Style();
@@ -252,13 +257,17 @@ class App:
         self.street_combo=ttk.Combobox(searchbar,textvariable=self.street_query,width=34)
         self.street_combo.pack(side=LEFT,padx=2)
         ttk.Button(searchbar,text="Найти улицу",command=self.search_street).pack(side=LEFT,padx=4)
-        self.canvas=Canvas(left,bg="#f4f6f4",highlightthickness=1,highlightbackground="#ccd4ce"); self.canvas.pack(fill=BOTH,expand=True)
+        self.map_viewport=ttk.Frame(left)
+        self.map_viewport.pack(fill=BOTH,expand=True)
+        self.canvas=Canvas(self.map_viewport,bg="#f4f6f4",highlightthickness=1,highlightbackground="#ccd4ce")
+        self.canvas.place(x=0,y=0,width=100,height=100)
+        # Размер окна просмотра отслеживается отдельно от увеличенного Canvas.
+        self.map_viewport.bind("<Configure>", self._on_map_viewport_configure)
         # ЛКМ: щелчок выбирает точку, перетаскивание перемещает карту.
         # ПКМ: только перемещение карты, без изменения точек маршрута.
         self.canvas.bind("<ButtonPress-1>", self.pan_start)
         self.canvas.bind("<B1-Motion>", self.pan_move)
         self.canvas.bind("<ButtonRelease-1>", self.pan_end)
-        self.canvas.bind("<Configure>",lambda e:self.draw_map())
         self.canvas.bind("<MouseWheel>",lambda e:self.zoom_at(1.3 if e.delta>0 else 1/1.3,e.x,e.y))
         self.canvas.bind("<Button-4>",lambda e:self.zoom_at(1.3,e.x,e.y))
         self.canvas.bind("<Button-5>",lambda e:self.zoom_at(1/1.3,e.x,e.y))
@@ -593,14 +602,55 @@ class App:
         messagebox.showerror("Ошибка загрузки карты", error_text)
     def extents(self):
         a,b,c,d=self.net.bounds; return a,b,c,d,max(.05,math.cos(math.radians((a+b)/2)))
+    def _on_map_viewport_configure(self, event=None):
+        if not self.net:
+            return
+        if self._viewport_resize_job is not None:
+            try:
+                self.root.after_cancel(self._viewport_resize_job)
+            except Exception:
+                pass
+        self._viewport_resize_job = self.root.after(140, self._finish_viewport_resize)
+
+    def _finish_viewport_resize(self):
+        self._viewport_resize_job = None
+        self.draw_map()
+
+    def _center_map_surface(self):
+        """Place the oversized map canvas in its neutral, centered position."""
+        if not hasattr(self, "canvas"):
+            return
+        if self._buffer_view_w > 0 and self._buffer_view_h > 0:
+            self._surface_left = -self._buffer_view_w / 2
+            self._surface_top = -self._buffer_view_h / 2
+            self.canvas.place_configure(x=round(self._surface_left), y=round(self._surface_top))
+
     def project(self,lat,lon,canvas=None):
-        c=canvas or self.canvas; w=max(100,c.winfo_width()); h=max(100,c.winfo_height()); a,b,lo,hi,cl=self.extents(); x0,x1=lo*cl,hi*cl; dx=max(1e-12,x1-x0); dy=max(1e-12,b-a); pad=24; sc=min((w-2*pad)/dx,(h-2*pad)/dy); ox=(w-dx*sc)/2; oy=(h-dy*sc)/2
-        bx=ox+(lon*cl-x0)*sc; by=h-(oy+(lat-a)*sc); px,py=self.pan
-        return w/2+(bx-w/2)*self.zoom+px,h/2+(by-h/2)*self.zoom+py
+        # Координаты возвращаются в системе увеличенного Canvas (2x2 окна).
+        vw=max(100,self._buffer_view_w or self.map_viewport.winfo_width())
+        vh=max(100,self._buffer_view_h or self.map_viewport.winfo_height())
+        a,b,lo,hi,cl=self.extents(); x0,x1=lo*cl,hi*cl
+        dx=max(1e-12,x1-x0); dy=max(1e-12,b-a); pad=24
+        sc=min((vw-2*pad)/dx,(vh-2*pad)/dy)
+        ox=(vw-dx*sc)/2; oy=(vh-dy*sc)/2
+        bx=ox+(lon*cl-x0)*sc
+        by=vh-(oy+(lat-a)*sc)
+        px,py=self.pan
+        return vw+(bx-vw/2)*self.zoom+px, vh+(by-vh/2)*self.zoom+py
+
     def unproject(self,x,y):
-        w=max(100,self.canvas.winfo_width()); h=max(100,self.canvas.winfo_height()); a,b,lo,hi,cl=self.extents(); x0,x1=lo*cl,hi*cl; dx=max(1e-12,x1-x0); dy=max(1e-12,b-a); pad=24; sc=min((w-2*pad)/dx,(h-2*pad)/dy); ox=(w-dx*sc)/2; oy=(h-dy*sc)/2; px,py=self.pan
-        bx=w/2+(x-w/2-px)/self.zoom; by=h/2+(y-h/2-py)/self.zoom
-        return a+(h-oy-by)/sc,(bx-ox)/sc/cl+x0/cl
+        # e.x/e.y Tkinter уже задаёт в локальных координатах Canvas,
+        # даже когда само окно Canvas сдвинуто внутри map_viewport.
+        vw=max(100,self._buffer_view_w or self.map_viewport.winfo_width())
+        vh=max(100,self._buffer_view_h or self.map_viewport.winfo_height())
+        a,b,lo,hi,cl=self.extents(); x0,x1=lo*cl,hi*cl
+        dx=max(1e-12,x1-x0); dy=max(1e-12,b-a); pad=24
+        sc=min((vw-2*pad)/dx,(vh-2*pad)/dy)
+        ox=(vw-dx*sc)/2; oy=(vh-dy*sc)/2; px,py=self.pan
+        bx=vw/2+(x-vw-px)/self.zoom
+        by=vh/2+(y-vh-py)/self.zoom
+        return a+(vh-oy-by)/sc, ((bx-ox)/sc+x0)/cl
+
     def zoom_at(self,factor,x=None,y=None):
         if not self.net:return
         w,h=self.canvas.winfo_width(),self.canvas.winfo_height()
@@ -617,44 +667,62 @@ class App:
         self._zoom_job=None
         self.draw_map()
     def pan_start(self, e, select_on_click=True):
-        # Не считаем нажатие щелчком до отпускания: это позволяет отличить
-        # выбор точки от перетаскивания даже при медленном движении мыши.
+        # Запоминаем экранную позицию мыши и самого Canvas. Во время движения
+        # перемещается только окно Canvas — количество объектов карты не влияет
+        # на частоту кадров.
         self.pan_anchor = {
-            "x": e.x, "y": e.y, "pan": self.pan,
+            "root_x": e.x_root, "root_y": e.y_root,
+            "surface_x": self._surface_left, "surface_y": self._surface_top,
             "moved": False, "select": select_on_click,
         }
 
     def pan_move(self, e):
         anchor = self.pan_anchor
-        if not anchor:
+        if not anchor or not self.net:
             return
-        dx, dy = e.x - anchor["x"], e.y - anchor["y"]
-        if not anchor["moved"] and (dx * dx + dy * dy) < 36:
+        dx = e.x_root - anchor["root_x"]
+        dy = e.y_root - anchor["root_y"]
+        if not anchor["moved"] and (dx * dx + dy * dy) < 25:
             return
         anchor["moved"] = True
-        prev_x = anchor.get("last_x", anchor["x"])
-        prev_y = anchor.get("last_y", anchor["y"])
-        step_x, step_y = e.x - prev_x, e.y - prev_y
-        anchor["last_x"], anchor["last_y"] = e.x, e.y
-        px, py = self.pan
-        self.pan = (px + step_x, py + step_y)
-        # Перемещаем уже готовые элементы Canvas. Полная перерисовка
-        # во время каждого события мыши была основной причиной рывков.
-        self.canvas.move("all", step_x, step_y)
+        vw=max(100,self._buffer_view_w); vh=max(100,self._buffer_view_h)
+        # Ограничиваем сдвиг только физическими границами буфера, чтобы
+        # область просмотра не открывала пустое место даже при резком движении.
+        left=anchor["surface_x"]+dx
+        top=anchor["surface_y"]+dy
+        left=max(-vw+2, min(-2, left))
+        top=max(-vh+2, min(-2, top))
+        self._surface_left=left; self._surface_top=top
+        self.canvas.place_configure(x=round(left),y=round(top))
 
     def pan_end(self, e):
         anchor = self.pan_anchor
         if not anchor:
             return
         self.pan_anchor = None
-        dx, dy = e.x - anchor["x"], e.y - anchor["y"]
-        dragged = anchor["moved"] or (dx * dx + dy * dy) >= 36
+        dx = e.x_root - anchor["root_x"]
+        dy = e.y_root - anchor["root_y"]
+        dragged = anchor["moved"] or (dx * dx + dy * dy) >= 25
         if not dragged and anchor["select"]:
             self.map_click(e)
-        elif dragged and self._map_draw_job is not None:
-            self.draw_map()
+            return
+        if dragged:
+            vw=max(100,self._buffer_view_w); vh=max(100,self._buffer_view_h)
+            # Пока остаётся запас буфера, карту не перерисовываем вообще.
+            # К его краю смещаем накопленное положение в pan и обновляем буфер.
+            near_edge = (
+                self._surface_left > -0.15*vw or self._surface_left < -0.85*vw or
+                self._surface_top > -0.15*vh or self._surface_top < -0.85*vh
+            )
+            if near_edge:
+                self.draw_map()
 
-    def fit_map(self):self.zoom=1;self.pan=(0,0);self.draw_map()
+    def fit_map(self):
+        self._center_map_surface()
+        self.zoom=1
+        self.pan=(0,0)
+        self.draw_map()
+
     def search_street(self):
         if not self.net:
             return messagebox.showinfo("Нет карты", "Сначала загрузите OSM PBF.")
@@ -668,6 +736,7 @@ class App:
         name, pts = matches[0]
         lat = sum(p[0] for p in pts) / len(pts)
         lon = sum(p[1] for p in pts) / len(pts)
+        self._center_map_surface()
         self.zoom = 3.0
         self.pan = (0.0, 0.0)
         x, y = self.project(lat, lon)
@@ -802,6 +871,13 @@ class App:
     def draw_map(self,selected=0):
         if not hasattr(self,"canvas"): return
         c=self.canvas
+        # Перед перерисовкой переносим физический сдвиг окна Canvas в логическую
+        # pan-позицию. Для обычного движения мыши этот код не вызывается.
+        if self.net and self._buffer_view_w > 0 and self._buffer_view_h > 0:
+            shift_x = self._surface_left + self._buffer_view_w/2
+            shift_y = self._surface_top + self._buffer_view_h/2
+            if shift_x or shift_y:
+                self.pan = (self.pan[0] + shift_x, self.pan[1] + shift_y)
         self._map_draw_token += 1
         token=self._map_draw_token
         if self._map_draw_job is not None:
@@ -810,21 +886,30 @@ class App:
             self._map_draw_job=None
         c.delete("all")
         if not self.net:
-            c.create_text(max(100,c.winfo_width()//2),max(80,c.winfo_height()//2),text="Загрузите локальный файл OSM PBF",fill="#68756b",font=("Segoe UI",14)); return
-        # Получаем географические границы видимой части холста.
-        w=max(100,c.winfo_width()); h=max(100,c.winfo_height())
+            vw=max(100,self.map_viewport.winfo_width()); vh=max(100,self.map_viewport.winfo_height())
+            c.place_configure(x=0,y=0,width=vw,height=vh)
+            self._surface_left=0; self._surface_top=0
+            c.create_text(vw/2,vh/2,text="Загрузите локальный файл OSM PBF",fill="#68756b",font=("Segoe UI",14))
+            return
+        # Буфер 2x2 окна: пользователь может сдвигать его, не создавая
+        # новые линии/полигоны при каждом событии мыши.
+        vw=max(100,self.map_viewport.winfo_width()); vh=max(100,self.map_viewport.winfo_height())
+        self._buffer_view_w=vw; self._buffer_view_h=vh
+        w=2*vw; h=2*vh
+        self._surface_left=-vw/2; self._surface_top=-vh/2
+        c.place_configure(x=round(self._surface_left),y=round(self._surface_top),width=w,height=h)
         # Кэшируем преобразование координат один раз на кадр: раньше
         # project() повторно вычислял географические границы и масштаб
         # для каждой вершины каждой дороги и каждого полигона.
         a,b,lo,hi,cl=self.extents()
         x0,x1=lo*cl,hi*cl; dx=max(1e-12,x1-x0); dy=max(1e-12,b-a)
-        pad=24; scale=min((w-2*pad)/dx,(h-2*pad)/dy)
-        ox=(w-dx*scale)/2; oy=(h-dy*scale)/2
+        pad=24; scale=min((vw-2*pad)/dx,(vh-2*pad)/dy)
+        ox=(vw-dx*scale)/2; oy=(vh-dy*scale)/2
         zoom=self.zoom; pan_x,pan_y=self.pan
         def map_project(lat,lon):
             bx=ox+(lon*cl-x0)*scale
-            by=h-(oy+(lat-a)*scale)
-            return w/2+(bx-w/2)*zoom+pan_x, h/2+(by-h/2)*zoom+pan_y
+            by=vh-(oy+(lat-a)*scale)
+            return vw+(bx-vw/2)*zoom+pan_x, vh+(by-vh/2)*zoom+pan_y
         corners=[self.unproject(0,0),self.unproject(w,0),self.unproject(0,h),self.unproject(w,h)]
         view=(min(q[0] for q in corners),max(q[0] for q in corners),min(q[1] for q in corners),max(q[1] for q in corners))
         segments=self.net.visible_render_segments(view)
@@ -834,7 +919,7 @@ class App:
             stride=math.ceil(len(segments)/14000)
             segments=segments[::stride]
         c.create_rectangle(0,0,w,h,fill="#f3f1e9",outline="",tags="base")
-        c.create_text(10,10,anchor="nw",text=f"Узлов: {self.net.g.number_of_nodes():,} • Дорог: {len(segments):,} • Объектов: {len(features):,} • {self.zoom:.2f}×",fill="#42534a",tags="map_info")
+        c.create_text(vw/2+10,vh/2+10,anchor="nw",text=f"Узлов: {self.net.g.number_of_nodes():,} • Дорог: {len(segments):,} • Объектов: {len(features):,} • {self.zoom:.2f}×",fill="#42534a",tags="map_info")
         # Draw land cover and buildings first, roads on top. Polygon rendering is chunked too.
         palette={"building":("#d8d2c8","#c4bbae"),"water":("#a9d8ec","#79bddb"),"riverbank":("#a9d8ec","#79bddb"),"lake":("#a9d8ec","#79bddb"),"forest":("#c8dfbd","#a9c99c"),"wood":("#c8dfbd","#a9c99c"),"park":("#d7e9c8","#b7d5a8"),"garden":("#dcebcf","#bfd8b0"),"grass":("#e0ebd2","#c9ddb8"),"meadow":("#e6edcf","#d0dfb4"),"farmland":("#eee6c9","#d9cda9"),"residential":("#eee9df","#ded6c9"),"industrial":("#e8e1dc","#d3c7be"),"wetland":("#d3e6df","#b3d3c9"),"scrub":("#d9e5c9","#bfd1a8"),"heath":("#e1e7ce","#c9d4ae"),"cemetery":("#d9e5d2","#bdcfb6"),"playground":("#e8e9c7","#d4d69f"),"recreation_ground":("#dce9cc","#c2d8b2"),"nature_reserve":("#cfe2c5","#a9c99d"),"golf_course":("#d6e8c8","#b7d5a8"),"wetland":("#d3e6df","#b3d3c9")}
         def feature_enabled(kind):
@@ -855,7 +940,7 @@ class App:
                     c.create_polygon(*coords,fill=fill,outline=outline,width=1,tags="land_feature")
             if stop<len(features):self._map_draw_job=self.root.after(3,lambda:draw_features(stop))
             else:draw_roads()
-        c.create_text(w-12,10,anchor="ne",text="Отрисовка карты…",fill="#65756a",tags="draw_status")
+        c.create_text(1.5*vw-12,vh/2+10,anchor="ne",text="Отрисовка карты…",fill="#65756a",tags="draw_status")
         def finish_overlay():
             if token != self._map_draw_token: return
             c.delete("draw_status")
