@@ -776,8 +776,14 @@ class App:
         if not self.net:return
         w,h=self.canvas.winfo_width(),self.canvas.winfo_height()
         x=w/2 if x is None else x; y=h/2 if y is None else y
-        old=self.zoom; new=max(.12,min(100.0,old*factor)); px,py=self.pan
-        self.pan=(x-w/2-(x-w/2-px)*new/old,y-h/2-(y-h/2-py)*new/old)
+        old=self.zoom
+        new=max(1.0,min(100.0,old*factor))
+        px,py=self.pan
+        if new <= 1.000001:
+            self.pan=(0.0,0.0)
+        else:
+            self.pan=(x-w/2-(x-w/2-px)*new/old,
+                      y-h/2-(y-h/2-py)*new/old)
         self.zoom=new
         # Wheel events are coalesced: redraw once after the user stops zooming.
         if self._zoom_job is not None:
@@ -787,6 +793,29 @@ class App:
     def _finish_zoom(self):
         self._zoom_job=None
         self.draw_map()
+    def _map_pan_limits(self):
+        """Legal offsets that keep the actual map inside the viewport."""
+        vw=max(100,self._buffer_view_w or self.map_viewport.winfo_width())
+        vh=max(100,self._buffer_view_h or self.map_viewport.winfo_height())
+        a,b,lo,hi,cl=self.extents()
+        dx=max(1e-12,(hi-lo)*cl); dy=max(1e-12,b-a); pad=24
+        scale=min((vw-2*pad)/dx,(vh-2*pad)/dy)
+        ox=(vw-dx*scale)/2; oy=(vh-dy*scale)/2
+        z=self.zoom
+        left=vw+(ox-vw/2)*z
+        right=vw+(ox+dx*scale-vw/2)*z
+        top=vh+(vh-(oy+dy*scale)-vh/2)*z
+        bottom=vh+(vh-oy-vh/2)*z
+        if right-left >= vw:
+            min_x,max_x=1.5*vw-right,0.5*vw-left
+        else:
+            min_x=max_x=0.0
+        if bottom-top >= vh:
+            min_y,max_y=1.5*vh-bottom,0.5*vh-top
+        else:
+            min_y=max_y=0.0
+        return min_x,max_x,min_y,max_y
+
     def pan_start(self, e, select_on_click=True):
         # Запоминаем экранную позицию мыши и самого Canvas. Во время движения
         # перемещается только окно Canvas — количество объектов карты не влияет
@@ -807,12 +836,14 @@ class App:
             return
         anchor["moved"] = True
         vw=max(100,self._buffer_view_w); vh=max(100,self._buffer_view_h)
-        # Ограничиваем сдвиг только физическими границами буфера, чтобы
-        # область просмотра не открывала пустое место даже при резком движении.
-        left=anchor["surface_x"]+dx
-        top=anchor["surface_y"]+dy
-        left=max(-vw+2, min(-2, left))
-        top=max(-vh+2, min(-2, top))
+        min_x,max_x,min_y,max_y=self._map_pan_limits()
+        # Include any uncommitted offset from a previous drag.
+        desired_x=self.pan[0]+anchor["surface_x"]+vw/2+dx
+        desired_y=self.pan[1]+anchor["surface_y"]+vh/2+dy
+        desired_x=max(min_x,min(max_x,desired_x))
+        desired_y=max(min_y,min(max_y,desired_y))
+        left=-vw/2+(desired_x-self.pan[0])
+        top=-vh/2+(desired_y-self.pan[1])
         self._surface_left=left; self._surface_top=top
         self.canvas.place_configure(x=round(left),y=round(top))
 
@@ -840,8 +871,8 @@ class App:
 
     def fit_map(self):
         self._center_map_surface()
-        self.zoom=1
-        self.pan=(0,0)
+        self.zoom=1.0
+        self.pan=(0.0,0.0)
         self.draw_map()
 
     def search_street(self):
@@ -1037,10 +1068,14 @@ class App:
             try:self.root.after_cancel(self._render_poll_job)
             except Exception:pass
             self._render_poll_job=None
-        c.delete("all")
-        self._map_photo=None
+        # Keep the previous base image visible until the replacement is ready.
+        c.delete("draw_status")
+        for overlay_tag in ("route", "marker", "zone", "street_label", "street_highlight"):
+            c.delete(overlay_tag)
 
         if not self.net:
+            c.delete("all")
+            self._map_photo=None
             if hasattr(self,"map_stats_label"):
                 self.map_stats_label.configure(text="Узлов: —    Дорог: —    Масштаб: —")
             vw=max(100,self.map_viewport.winfo_width()); vh=max(100,self.map_viewport.winfo_height())
@@ -1198,8 +1233,10 @@ class App:
                 self.log(f"Ошибка отрисовки карты: {error}")
                 return
             try:
-                self._map_photo=ImageTk.PhotoImage(bitmap,master=self.root)
-                self.canvas.create_image(0,0,anchor="nw",image=self._map_photo,tags="map_image")
+                new_photo=ImageTk.PhotoImage(bitmap,master=self.root)
+                self.canvas.delete("map_image")
+                self.canvas.create_image(0,0,anchor="nw",image=new_photo,tags="map_image")
+                self._map_photo=new_photo
                 self.canvas.tag_lower("map_image")
                 self.refresh_map_overlays(selected,project=self._render_project,
                                           viewport=self._render_viewport)
