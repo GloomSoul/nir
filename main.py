@@ -155,14 +155,10 @@ class RoadNetwork:
         self._render_lat_span = max(1e-12, lat1-lat0)
         self._render_lon_span = max(1e-12, lon1-lon0)
         seen = set()
-        # Равномерная выборка рёбер для изображения: ограничиваем только
-        # визуальный индекс, не сам граф маршрутизации. Это снижает RAM и
-        # не оставляет на карте только первые по порядку OSM-сегменты.
-        edge_total = max(1, self.g.number_of_edges())
-        edge_stride = max(1, math.ceil(edge_total / 90000))
-        for edge_no, (u, v) in enumerate(self.g.edges()):
-            if edge_no % edge_stride:
-                continue
+        # Для карты индексируем ВСЕ дорожные рёбра. Выборочная отрисовка
+        # отдельных рёбер давала видимые разрывы в непрерывных улицах.
+        # Ограничиваем поиск пространственной сеткой и рисуем только viewport.
+        for u, v in self.g.edges():
             key = (u, v) if u < v else (v, u)
             if key in seen: continue
             seen.add(key)
@@ -173,15 +169,11 @@ class RoadNetwork:
             x1 = max(0, min(23, int((max(a[1],b[1])-lon0)/self._render_lon_span*24)))
             y0 = max(0, min(23, int((min(a[0],b[0])-lat0)/self._render_lat_span*24)))
             y1 = max(0, min(23, int((max(a[0],b[0])-lat0)/self._render_lat_span*24)))
-            # Соседние точки обычно занимают 1–2 ячейки; длинные сегменты
-            # индексируем по центру, не размножая ссылки на десятки ячеек.
-            if (x1-x0+1)*(y1-y0+1) > 9:
-                gx=(x0+x1)//2; gy=(y0+y1)//2
-                self.render_grid.setdefault((gx,gy), []).append(idx)
-            else:
-                for gy in range(y0, y1+1):
-                    for gx in range(x0, x1+1):
-                        self.render_grid.setdefault((gx,gy), []).append(idx)
+            # Записываем сегмент во все ячейки его ограничивающего прямоугольника.
+            # Иначе длинные диагональные дороги терялись при поиске viewport.
+            for gy in range(y0, y1+1):
+                for gx in range(x0, x1+1):
+                    self.render_grid.setdefault((gx,gy), []).append(idx)
     def visible_render_segments(self, bounds):
         # bounds = (min_lat, max_lat, min_lon, max_lon)
         lat0, lat1, lon0, lon1 = self.bounds
@@ -274,7 +266,7 @@ class App:
         left=ttk.Frame(outer); right=ttk.Frame(outer,width=300); outer.add(left,weight=4); outer.add(right,weight=1)
         tools=ttk.Frame(left); tools.pack(fill=X,pady=(0,5))
         for label,mode in [("Выбрать начало","start"),("Выбрать финиш","finish"),("Добавить зону штрафа","zone")]: ttk.Radiobutton(tools,text=label,value=mode,variable=self.pick_mode).pack(side=LEFT,padx=4)
-        self.show_buildings=IntVar(value=0); self.show_green=IntVar(value=0); self.show_water=IntVar(value=1)
+        self.show_buildings=IntVar(value=0); self.show_green=IntVar(value=0); self.show_water=IntVar(value=0)
         ttk.Checkbutton(tools,text="Здания",variable=self.show_buildings,command=self.draw_map).pack(side=LEFT,padx=3)
         ttk.Checkbutton(tools,text="Зелень",variable=self.show_green,command=self.draw_map).pack(side=LEFT,padx=3)
         ttk.Checkbutton(tools,text="Вода",variable=self.show_water,command=self.draw_map).pack(side=LEFT,padx=3)
@@ -1015,12 +1007,9 @@ class App:
         segments=net.visible_render_segments(view)
         features=net.visible_features(view)
 
-        # Conservative drawing budgets are only for the visual layer. The full
-        # networkx graph remains untouched for Dijkstra, A* and nonlinear routing.
-        road_budget=9000 if zoom<1.5 else (14000 if zoom<3.0 else 20000)
-        if len(segments)>road_budget:
-            stride=math.ceil(len(segments)/road_budget)
-            segments=segments[::stride]
+        # Не прореживаем дорожные сегменты: это создавало пунктирные улицы.
+        # Сетка уже ограничивает выборку текущей областью карты, а растрирование
+        # выполняется в фоновом потоке, поэтому полный viewport не блокирует UI.
         feature_budget=0 if zoom<1.15 else (650 if zoom<2.5 else 1400)
         if feature_budget<=0:
             features=[]
@@ -1086,7 +1075,7 @@ class App:
                         color,width="#f4c982",2
                     else:
                         color,width="#ffffff",1
-                    painter.line((x1,y1,x2,y2),fill=color,width=width)
+                    painter.line((x1,y1,x2,y2),fill=color,width=max(2,width))
                 if not cancel.is_set():
                     self._render_queue.put((token,bitmap,None))
             except Exception as exc:
