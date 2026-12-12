@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Offline Route Optimizer 3.0 — Windows 10/11, CPython 3.11.x."""
+"""Offline Route Optimizer 3.2 — raster map rendering, Windows 10/11, CPython 3.11.9."""
 from __future__ import annotations
-import csv, json, math, os, sys, time, threading, pickle, shutil, uuid
+import csv, json, math, os, sys, time, threading, pickle, shutil, uuid, queue
 from nonlinear_optimizer import optimize_nonlinear, evaluate_path, generate_alternatives
 from datetime import datetime
 from tkinter import Tk, Toplevel, Canvas, StringVar, DoubleVar, IntVar, END, BOTH, LEFT, RIGHT, X, Y, W, E, N, S
 from tkinter import ttk, filedialog, messagebox
+from PIL import Image, ImageDraw, ImageTk
 
 if sys.version_info[:2] != (3, 11):
     raise SystemExit(f"Требуется Python 3.11.x (рекомендуется 3.11.9). Сейчас: {sys.version.split()[0]}")
@@ -46,7 +47,7 @@ class OSMBuilder(osmium.SimpleHandler):
             elif t.get("waterway") in {"riverbank", "dock", "canal"}: kind = "water"
             elif t.get("landuse") in {"forest", "grass", "meadow", "farmland", "residential", "industrial", "recreation_ground", "cemetery"}: kind = t.get("landuse")
             elif t.get("leisure") in {"park", "garden", "nature_reserve", "golf_course", "playground"}: kind = t.get("leisure")
-            if kind and len(self.features) < 16000:
+            if kind and len(self.features) < 10000:
                 pts = [self.coords.get(r) for r in refs]
                 if all(pts) and len(pts) <= 500: self.features.append((kind, pts))
         if t.get("highway") not in HIGHWAYS or t.get("access") in {"no","private"} or t.get("motor_vehicle") in {"no","private"}: return
@@ -124,7 +125,7 @@ class RoadNetwork:
         # Старый кэш совместим: ограничиваем только слой визуальных полигонов,
         # не заставляя пользователя повторно разбирать большой PBF-файл.
         self.features = [(kind, pts) for kind, pts in self.features
-                         if len(pts) <= 500][:16000]
+                         if len(pts) <= 500][:10000]
         if not self.g.number_of_edges():
             raise ValueError("В кэше или PBF не найдены подходящие дорожные сегменты.")
         self.street_names = sorted({name for name, _ in self.street_geometries}, key=str.casefold)
@@ -132,13 +133,13 @@ class RoadNetwork:
         self.ids = list(self.g.nodes)
         self.bounds = (min(p[0] for p in self.coords.values()), max(p[0] for p in self.coords.values()), min(p[1] for p in self.coords.values()), max(p[1] for p in self.coords.values()))
         # Separate feature buckets: only polygons near the current viewport are queried.
-        self.feature_grid = {}; self.feature_grid_size = 48
+        self.feature_grid = {}; self.feature_grid_size = 32
         lat0, lat1, lon0, lon1 = self.bounds
         self._feature_lat_span=max(1e-12,lat1-lat0); self._feature_lon_span=max(1e-12,lon1-lon0)
         for fi, (kind, pts) in enumerate(self.features):
             ys=[p[0] for p in pts]; xs=[p[1] for p in pts]
-            gx0=max(0,min(47,int((min(xs)-lon0)/self._feature_lon_span*48))); gx1=max(0,min(47,int((max(xs)-lon0)/self._feature_lon_span*48)))
-            gy0=max(0,min(47,int((min(ys)-lat0)/self._feature_lat_span*48))); gy1=max(0,min(47,int((max(ys)-lat0)/self._feature_lat_span*48)))
+            gx0=max(0,min(31,int((min(xs)-lon0)/self._feature_lon_span*32))); gx1=max(0,min(31,int((max(xs)-lon0)/self._feature_lon_span*32)))
+            gy0=max(0,min(31,int((min(ys)-lat0)/self._feature_lat_span*32))); gy1=max(0,min(31,int((max(ys)-lat0)/self._feature_lat_span*32)))
             # Avoid pathological huge polygons occupying every bucket.
             if (gx1-gx0+1)*(gy1-gy0+1)>180: continue
             for gy in range(gy0,gy1+1):
@@ -147,26 +148,31 @@ class RoadNetwork:
         # Благодаря этому при масштабировании не приходится перебирать весь граф.
         # Отдельный облегчённый индекс только для изображения карты. Граф маршрутизации
         # остаётся полным; визуальный индекс ограничен, чтобы не расходовать всю RAM.
-        self.render_grid_size = 32
+        self.render_grid_size = 24
         self.render_grid = {}
         self.render_segments = []
         lat0, lat1, lon0, lon1 = self.bounds
         self._render_lat_span = max(1e-12, lat1-lat0)
         self._render_lon_span = max(1e-12, lon1-lon0)
         seen = set()
-        for u, v in self.g.edges():
-            if len(self.render_segments) >= 180000:
-                break
-            key = (u, v) if repr(u) < repr(v) else (v, u)
+        # Равномерная выборка рёбер для изображения: ограничиваем только
+        # визуальный индекс, не сам граф маршрутизации. Это снижает RAM и
+        # не оставляет на карте только первые по порядку OSM-сегменты.
+        edge_total = max(1, self.g.number_of_edges())
+        edge_stride = max(1, math.ceil(edge_total / 90000))
+        for edge_no, (u, v) in enumerate(self.g.edges()):
+            if edge_no % edge_stride:
+                continue
+            key = (u, v) if u < v else (v, u)
             if key in seen: continue
             seen.add(key)
             idx = len(self.render_segments)
             self.render_segments.append((u, v))
             a, b = self.coords[u], self.coords[v]
-            x0 = max(0, min(31, int((min(a[1],b[1])-lon0)/self._render_lon_span*32)))
-            x1 = max(0, min(31, int((max(a[1],b[1])-lon0)/self._render_lon_span*32)))
-            y0 = max(0, min(31, int((min(a[0],b[0])-lat0)/self._render_lat_span*32)))
-            y1 = max(0, min(31, int((max(a[0],b[0])-lat0)/self._render_lat_span*32)))
+            x0 = max(0, min(23, int((min(a[1],b[1])-lon0)/self._render_lon_span*24)))
+            x1 = max(0, min(23, int((max(a[1],b[1])-lon0)/self._render_lon_span*24)))
+            y0 = max(0, min(23, int((min(a[0],b[0])-lat0)/self._render_lat_span*24)))
+            y1 = max(0, min(23, int((max(a[0],b[0])-lat0)/self._render_lat_span*24)))
             # Соседние точки обычно занимают 1–2 ячейки; длинные сегменты
             # индексируем по центру, не размножая ссылки на десятки ячеек.
             if (x1-x0+1)*(y1-y0+1) > 9:
@@ -183,8 +189,8 @@ class RoadNetwork:
         a,b = max(lat0,min(a,b)), min(lat1,max(a,b))
         c,d = max(lon0,min(c,d)), min(lon1,max(c,d))
         if a>b or c>d: return []
-        gx0=max(0,min(31,int((c-lon0)/self._render_lon_span*32))); gx1=max(0,min(31,int((d-lon0)/self._render_lon_span*32)))
-        gy0=max(0,min(31,int((a-lat0)/self._render_lat_span*32))); gy1=max(0,min(31,int((b-lat0)/self._render_lat_span*32)))
+        gx0=max(0,min(23,int((c-lon0)/self._render_lon_span*24))); gx1=max(0,min(23,int((d-lon0)/self._render_lon_span*24)))
+        gy0=max(0,min(23,int((a-lat0)/self._render_lat_span*24))); gy1=max(0,min(23,int((b-lat0)/self._render_lat_span*24)))
         ids=set()
         for gy in range(gy0,gy1+1):
             for gx in range(gx0,gx1+1): ids.update(self.render_grid.get((gx,gy),()))
@@ -193,8 +199,8 @@ class RoadNetwork:
         a,b,c,d=bounds; lat0,lat1,lon0,lon1=self.bounds
         a,b=max(lat0,min(a,b)),min(lat1,max(a,b)); c,d=max(lon0,min(c,d)),min(lon1,max(c,d))
         if a>b or c>d:return []
-        gx0=max(0,min(47,int((c-lon0)/self._feature_lon_span*48))); gx1=max(0,min(47,int((d-lon0)/self._feature_lon_span*48)))
-        gy0=max(0,min(47,int((a-lat0)/self._feature_lat_span*48))); gy1=max(0,min(47,int((b-lat0)/self._feature_lat_span*48)))
+        gx0=max(0,min(31,int((c-lon0)/self._feature_lon_span*32))); gx1=max(0,min(31,int((d-lon0)/self._feature_lon_span*32)))
+        gy0=max(0,min(31,int((a-lat0)/self._feature_lat_span*32))); gy1=max(0,min(31,int((b-lat0)/self._feature_lat_span*32)))
         ids=set()
         for gy in range(gy0,gy1+1):
             for gx in range(gx0,gx1+1): ids.update(self.feature_grid.get((gx,gy),()))
@@ -227,6 +233,15 @@ class App:
         self.root=root; root.title("Моделирование работы нелинейного программирования в задачах поиска оптимального маршрута."); root.geometry("1360x860"); root.minsize(1050,700)
         self.net=None; self.map_file=""; self.start=None; self.finish=None; self.zones=[]; self.routes=[]; self.events=[]; self.comparison=[]
         self._map_draw_token=0; self._map_draw_job=None; self._map_load_token=0
+        # Фоновый растровый рендер: на Canvas остаётся одно изображение карты,
+        # а не десятки тысяч отдельных графических объектов.
+        self._render_queue=queue.Queue()
+        self._render_cancel=None
+        self._render_thread=None
+        self._render_poll_job=None
+        self._map_photo=None
+        self._render_project=None
+        self._render_viewport=None
         self.pick_mode=StringVar(value="start"); self.alpha=DoubleVar(value=1.0); self.zone_radius=DoubleVar(value=300); self.zone_weight=DoubleVar(value=3.0)
         self.avoid_radius=DoubleVar(value=0); self.avoid_weight=DoubleVar(value=10); self.max_distance=DoubleVar(value=0)
         self.route_count=IntVar(value=5); self.zoom=1.0; self.pan=(0.0,0.0); self.pan_anchor=None; self._zoom_job=None; self._calculation_running=False
@@ -941,40 +956,48 @@ class App:
             # Меняем только толщину/выделение маршрута, не перестраивая карту.
             self.refresh_map_overlays(int(sel[0]))
     def draw_map(self,selected=0):
-        if not hasattr(self,"canvas"): return
+        """Render the static map into one cached bitmap on a worker thread.
+
+        Canvas is intentionally kept almost empty: panning moves a single image
+        instead of thousands of road/building items. Route/marker overlays remain
+        separate Canvas objects and can be refreshed without rebuilding the map.
+        """
+        if not hasattr(self,"canvas"):
+            return
         c=self.canvas
-        # Перед перерисовкой переносим физический сдвиг окна Canvas в логическую
-        # pan-позицию. Для обычного движения мыши этот код не вызывается.
+        # Fold the physical Canvas-window offset into logical pan before rebuilding.
         if self.net and self._buffer_view_w > 0 and self._buffer_view_h > 0:
-            shift_x = self._surface_left + self._buffer_view_w/2
-            shift_y = self._surface_top + self._buffer_view_h/2
+            shift_x=self._surface_left+self._buffer_view_w/2
+            shift_y=self._surface_top+self._buffer_view_h/2
             if shift_x or shift_y:
-                self.pan = (self.pan[0] + shift_x, self.pan[1] + shift_y)
+                self.pan=(self.pan[0]+shift_x,self.pan[1]+shift_y)
+
         self._map_draw_token += 1
         token=self._map_draw_token
-        if self._map_draw_job is not None:
-            try: self.root.after_cancel(self._map_draw_job)
-            except Exception: pass
-            self._map_draw_job=None
+        if self._render_cancel is not None:
+            self._render_cancel.set()
+        if self._render_poll_job is not None:
+            try:self.root.after_cancel(self._render_poll_job)
+            except Exception:pass
+            self._render_poll_job=None
         c.delete("all")
+        self._map_photo=None
+
         if not self.net:
-            if hasattr(self, "map_stats_label"):
+            if hasattr(self,"map_stats_label"):
                 self.map_stats_label.configure(text="Узлов: —    Дорог: —    Масштаб: —")
             vw=max(100,self.map_viewport.winfo_width()); vh=max(100,self.map_viewport.winfo_height())
             c.place_configure(x=0,y=0,width=vw,height=vh)
             self._surface_left=0; self._surface_top=0
             c.create_text(vw/2,vh/2,text="Загрузите локальный файл OSM PBF",fill="#68756b",font=("Segoe UI",14))
             return
-        # Буфер 2x2 окна: пользователь может сдвигать его, не создавая
-        # новые линии/полигоны при каждом событии мыши.
+
         vw=max(100,self.map_viewport.winfo_width()); vh=max(100,self.map_viewport.winfo_height())
         self._buffer_view_w=vw; self._buffer_view_h=vh
         w=2*vw; h=2*vh
         self._surface_left=-vw/2; self._surface_top=-vh/2
         c.place_configure(x=round(self._surface_left),y=round(self._surface_top),width=w,height=h)
-        # Кэшируем преобразование координат один раз на кадр: раньше
-        # project() повторно вычислял географические границы и масштаб
-        # для каждой вершины каждой дороги и каждого полигона.
+
         a,b,lo,hi,cl=self.extents()
         x0,x1=lo*cl,hi*cl; dx=max(1e-12,x1-x0); dy=max(1e-12,b-a)
         pad=24; scale=min((vw-2*pad)/dx,(vh-2*pad)/dy)
@@ -984,80 +1007,132 @@ class App:
             bx=ox+(lon*cl-x0)*scale
             by=vh-(oy+(lat-a)*scale)
             return vw+(bx-vw/2)*zoom+pan_x, vh+(by-vh/2)*zoom+pan_y
+
         corners=[self.unproject(0,0),self.unproject(w,0),self.unproject(0,h),self.unproject(w,h)]
-        view=(min(q[0] for q in corners),max(q[0] for q in corners),min(q[1] for q in corners),max(q[1] for q in corners))
-        segments=self.net.visible_render_segments(view)
-        features=self.net.visible_features(view)
-        # Жёсткий бюджет объектов для плавной работы на обычных ноутбуках.
-        # При приближении лимит растёт, но никогда не становится бесконечным.
-        road_budget = 7000 if self.zoom < 1.5 else (11000 if self.zoom < 3.0 else 16000)
-        if len(segments) > road_budget:
+        view=(min(q[0] for q in corners),max(q[0] for q in corners),
+              min(q[1] for q in corners),max(q[1] for q in corners))
+        net=self.net
+        segments=net.visible_render_segments(view)
+        features=net.visible_features(view)
+
+        # Conservative drawing budgets are only for the visual layer. The full
+        # networkx graph remains untouched for Dijkstra, A* and nonlinear routing.
+        road_budget=9000 if zoom<1.5 else (14000 if zoom<3.0 else 20000)
+        if len(segments)>road_budget:
             stride=math.ceil(len(segments)/road_budget)
             segments=segments[::stride]
-        feature_budget = 0 if self.zoom < 1.25 else (900 if self.zoom < 2.5 else 2200)
-        c.create_rectangle(0,0,w,h,fill="#f3f1e9",outline="",tags="base")
-        info_text=(
-            f"Узлов: {self.net.g.number_of_nodes():,}    "
-            f"Дорог: {self.net.g.number_of_edges():,}    "
-            f"Масштаб: {self.zoom:.1f}×"
-        )
-        if hasattr(self, "map_stats_label"):
-            self.map_stats_label.configure(text=info_text)
-        # Draw land cover and buildings first, roads on top. Polygon rendering is chunked too.
-        palette={"building":("#d8d2c8","#c4bbae"),"water":("#a9d8ec","#79bddb"),"riverbank":("#a9d8ec","#79bddb"),"lake":("#a9d8ec","#79bddb"),"forest":("#c8dfbd","#a9c99c"),"wood":("#c8dfbd","#a9c99c"),"park":("#d7e9c8","#b7d5a8"),"garden":("#dcebcf","#bfd8b0"),"grass":("#e0ebd2","#c9ddb8"),"meadow":("#e6edcf","#d0dfb4"),"farmland":("#eee6c9","#d9cda9"),"residential":("#eee9df","#ded6c9"),"industrial":("#e8e1dc","#d3c7be"),"wetland":("#d3e6df","#b3d3c9"),"scrub":("#d9e5c9","#bfd1a8"),"heath":("#e1e7ce","#c9d4ae"),"cemetery":("#d9e5d2","#bdcfb6"),"playground":("#e8e9c7","#d4d69f"),"recreation_ground":("#dce9cc","#c2d8b2"),"nature_reserve":("#cfe2c5","#a9c99d"),"golf_course":("#d6e8c8","#b7d5a8"),"wetland":("#d3e6df","#b3d3c9")}
-        def feature_enabled(kind):
-            if kind=="building": return bool(self.show_buildings.get())
-            if kind in {"water","riverbank","lake"}: return bool(self.show_water.get())
-            return bool(self.show_green.get())
-        # Не перебираем отключённые слои. На дальнем масштабе полигоны
-        # вообще не нужны: достаточно дорожного каркаса.
-        if feature_budget <= 0:
-            features = []
+        feature_budget=0 if zoom<1.15 else (650 if zoom<2.5 else 1400)
+        if feature_budget<=0:
+            features=[]
         else:
-            features = [item for item in features if feature_enabled(item[0])]
-            if len(features) > feature_budget:
+            enabled_buildings=bool(self.show_buildings.get())
+            enabled_water=bool(self.show_water.get())
+            enabled_green=bool(self.show_green.get())
+            def feature_enabled(kind):
+                if kind=="building":return enabled_buildings
+                if kind in {"water","riverbank","lake"}:return enabled_water
+                return enabled_green
+            features=[item for item in features if feature_enabled(item[0])]
+            if len(features)>feature_budget:
                 stride=math.ceil(len(features)/feature_budget)
                 features=features[::stride]
-        def draw_features(pos=0):
-            if token != self._map_draw_token:return
-            stop=min(pos+100,len(features))
-            for kind,poly in features[pos:stop]:
-                if not feature_enabled(kind):continue
-                coords=[]
-                for lat,lon in poly:
-                    x,y=map_project(lat,lon)
-                    coords.extend((x,y))
-                if len(coords)>=6:
+
+        if hasattr(self,"map_stats_label"):
+            self.map_stats_label.configure(
+                text=(f"Узлов: {net.g.number_of_nodes():,}    "
+                      f"Дорог: {net.g.number_of_edges():,}    Масштаб: {zoom:.1f}×")
+            )
+        c.create_text(1.5*vw-12,vh/2+10,anchor="ne",text="Подготовка изображения карты…",
+                      fill="#65756a",tags="draw_status")
+
+        palette={
+            "building":("#d8d2c8","#c4bbae"),"water":("#a9d8ec","#79bddb"),
+            "riverbank":("#a9d8ec","#79bddb"),"lake":("#a9d8ec","#79bddb"),
+            "forest":("#c8dfbd","#a9c99c"),"wood":("#c8dfbd","#a9c99c"),
+            "park":("#d7e9c8","#b7d5a8"),"garden":("#dcebcf","#bfd8b0"),
+            "grass":("#e0ebd2","#c9ddb8"),"meadow":("#e6edcf","#d0dfb4"),
+            "farmland":("#eee6c9","#d9cda9"),"residential":("#eee9df","#ded6c9"),
+            "industrial":("#e8e1dc","#d3c7be"),"wetland":("#d3e6df","#b3d3c9"),
+            "scrub":("#d9e5c9","#bfd1a8"),"heath":("#e1e7ce","#c9d4ae"),
+            "cemetery":("#d9e5d2","#bdcfb6"),"playground":("#e8e9c7","#d4d69f"),
+            "recreation_ground":("#dce9cc","#c2d8b2"),
+            "nature_reserve":("#cfe2c5","#a9c99d"),"golf_course":("#d6e8c8","#b7d5a8")
+        }
+        cancel=threading.Event()
+        self._render_cancel=cancel
+        self._render_project=map_project
+        self._render_viewport=(vw,vh,w,h)
+
+        def render_worker():
+            try:
+                bitmap=Image.new("RGB",(w,h),"#f3f1e9")
+                painter=ImageDraw.Draw(bitmap)
+                # Areas are painted first so roads remain clearly visible.
+                for index,(kind,poly) in enumerate(features):
+                    if index%64==0 and cancel.is_set():return
                     fill,outline=palette.get(kind,("#e2e6dc","#cbd2c5"))
-                    c.create_polygon(*coords,fill=fill,outline=outline,width=1,tags="land_feature")
-            if stop<len(features):self._map_draw_job=self.root.after(3,lambda:draw_features(stop))
-            else:draw_roads()
-        c.create_text(1.5*vw-12,vh/2+10,anchor="ne",text="Отрисовка карты…",fill="#65756a",tags="draw_status")
-        def finish_overlay():
-            if token != self._map_draw_token: return
-            c.delete("draw_status")
-            self.refresh_map_overlays(selected, project=map_project, viewport=(vw, vh, w, h))
-            self._map_draw_job=None
-        # Рисуем небольшими порциями, чтобы Tkinter не зависал и окно не белело.
-        batch_size=650
-        def draw_chunk(pos=0):
-            if token != self._map_draw_token: return
-            stop=min(pos+batch_size,len(segments))
-            for u,v in segments[pos:stop]:
-                x1,y1=map_project(*self.net.coords[u]); x2,y2=map_project(*self.net.coords[v])
-                # Отсекаем линии далеко за экраном.
-                if max(x1,x2)<-20 or min(x1,x2)>w+20 or max(y1,y2)<-20 or min(y1,y2)>h+20: continue
-                kind=self.net.g[u][v].get("highway","road")
-                if kind in {"motorway","motorway_link","trunk","trunk_link"}: color,width="#e7a36d",2
-                elif kind in {"primary","primary_link","secondary","secondary_link"}: color,width="#f4c982",1.6
-                else: color,width="#ffffff",1.0
-                c.create_line(x1,y1,x2,y2,fill=color,width=width,tags="road")
-            if stop < len(segments):
-                self._map_draw_job=self.root.after(3,lambda:draw_chunk(stop))
-            else: finish_overlay()
-        def draw_roads():
-            if token==self._map_draw_token: draw_chunk()
-        draw_features()
+                    points=[map_project(lat,lon) for lat,lon in poly]
+                    if len(points)>=3:
+                        painter.polygon(points,fill=fill,outline=outline)
+                for index,(u,v) in enumerate(segments):
+                    if index%512==0 and cancel.is_set():return
+                    x1,y1=map_project(*net.coords[u]); x2,y2=map_project(*net.coords[v])
+                    if max(x1,x2)<-20 or min(x1,x2)>w+20 or max(y1,y2)<-20 or min(y1,y2)>h+20:
+                        continue
+                    kind=net.g[u][v].get("highway","road")
+                    if kind in {"motorway","motorway_link","trunk","trunk_link"}:
+                        color,width="#e7a36d",2
+                    elif kind in {"primary","primary_link","secondary","secondary_link"}:
+                        color,width="#f4c982",2
+                    else:
+                        color,width="#ffffff",1
+                    painter.line((x1,y1,x2,y2),fill=color,width=width)
+                if not cancel.is_set():
+                    self._render_queue.put((token,bitmap,None))
+            except Exception as exc:
+                if not cancel.is_set():
+                    self._render_queue.put((token,None,exc))
+
+        self._render_thread=threading.Thread(target=render_worker,name="MapRasterRenderer",daemon=True)
+        self._render_thread.start()
+        self._render_poll_job=self.root.after(40,lambda:self._poll_map_render(token,selected))
+
+    def _poll_map_render(self,token,selected=0):
+        """Transfer completed worker bitmap to Tk on the UI thread."""
+        self._render_poll_job=None
+        latest=None
+        try:
+            while True:
+                item=self._render_queue.get_nowait()
+                if item[0]==token:
+                    latest=item
+        except queue.Empty:
+            pass
+        if token!=self._map_draw_token:
+            return
+        if latest is not None:
+            _,bitmap,error=latest
+            self.canvas.delete("draw_status")
+            if error is not None:
+                self.canvas.create_text(self._buffer_view_w,self._buffer_view_h,
+                    text=f"Ошибка отрисовки карты: {error}",fill="#b91c1c",tags="draw_status")
+                self.log(f"Ошибка отрисовки карты: {error}")
+                return
+            try:
+                self._map_photo=ImageTk.PhotoImage(bitmap,master=self.root)
+                self.canvas.create_image(0,0,anchor="nw",image=self._map_photo,tags="map_image")
+                self.canvas.tag_lower("map_image")
+                self.refresh_map_overlays(selected,project=self._render_project,
+                                          viewport=self._render_viewport)
+            except Exception as exc:
+                self.canvas.create_text(self._buffer_view_w,self._buffer_view_h,
+                    text=f"Не удалось показать карту: {exc}",fill="#b91c1c",tags="draw_status")
+                self.log(f"Не удалось показать карту: {exc}")
+            return
+        worker=self._render_thread
+        if worker is not None and worker.is_alive():
+            self._render_poll_job=self.root.after(40,lambda:self._poll_map_render(token,selected))
+
     def _sync_street_button(self):
         if hasattr(self, "street_toggle_button"):
             self.street_toggle_button.configure(
