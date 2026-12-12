@@ -15,8 +15,6 @@ import networkx as nx
 
 
 def _edge_exposure(net, u, v, data, zones, avoid_radius, avoid_weight):
-    if not zones and avoid_radius <= 0:
-        return 0.0
     a, b = net.coords[u], net.coords[v]
     mid = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
     length = max(0.001, float(data.get("length", 0.001)))
@@ -49,7 +47,8 @@ def evaluate_path(net, path, zones=None, alpha=1.0, avoid_radius=0.0, avoid_weig
         lengths.append(max(0.001, float(data.get("length", 0.001))))
         exposures.append(_edge_exposure(net, u, v, data, zones, avoid_radius, avoid_weight))
     L, Q = sum(lengths), sum(exposures)
-    scale = getattr(net, "reference_length", 1000.0)
+    all_lengths = [max(0.001, float(d.get("length", 0.001))) for _, _, d in net.g.edges(data=True)]
+    scale = max(1000.0, sum(all_lengths) / max(1, len(all_lengths)))
     return {"distance_m": L, "exposure": Q, "objective": L + alpha * Q * Q / scale}
 
 
@@ -63,19 +62,6 @@ def optimize_nonlinear(net, start, finish, zones=None, alpha=1.0,
     avoid_weight = max(0.0, float(avoid_weight))
     s, t = net.nearest(start), net.nearest(finish)
     graph = net.g
-    # With no penalty zones (or alpha=0), the objective is pure distance.
-    # Solve it once instead of running Frank-Wolfe over a huge graph.
-    if not zones or alpha <= 0:
-        distance, path = nx.bidirectional_dijkstra(graph, s, t, weight="length")
-        distance = sum(max(0.001, float(graph[u][v].get("length", 0.001)))
-                       for u, v in zip(path, path[1:]))
-        metrics = evaluate_path(net, path, zones, alpha, avoid_radius, avoid_weight)
-        route = {"nodes": path, "coords": [net.coords[n] for n in path],
-                 **metrics, "node_count": len(path), "method": "nonlinear_fw",
-                 "iterations": 0, "relaxation_objective": metrics["objective"],
-                 "frank_wolfe_gap": 0.0, "converged": True,
-                 "model": "F(x)=L(x)+alpha*Q(x)^2/L_ref"}
-        return route, [metrics["objective"]], [0.0]
     edges = list(graph.edges(data=True))
     if not edges:
         raise ValueError("Дорожный граф пуст.")
@@ -88,8 +74,7 @@ def optimize_nonlinear(net, start, finish, zones=None, alpha=1.0,
         exposure[key] = _edge_exposure(net, u, v, data, zones, avoid_radius, avoid_weight)
 
     # A stable scale keeps the nonlinear term numerically comparable to metres.
-    reference_length = getattr(net, "reference_length",
-                               max(1000.0, sum(length.values()) / max(1, len(length))))
+    reference_length = max(1000.0, sum(length.values()) / max(1, len(length)))
 
     def path_edges(path):
         return list(zip(path, path[1:]))
@@ -185,17 +170,18 @@ def generate_alternatives(net, start, finish, zones=None, alpha=1.0,
     zones = zones or []
     s, t = net.nearest(start), net.nearest(finish)
     graph = net.g
-    if graph.number_of_edges() == 0:
+    edges = list(graph.edges(data=True))
+    if not edges:
         raise ValueError("Дорожный граф пуст.")
     alpha = max(0.0, float(alpha))
-    # Avoid materializing every graph edge in RAM for the common no-penalty case.
-    scale = getattr(net, "reference_length", 1000.0)
-    has_penalties = bool(zones) and (alpha > 0 or avoid_radius > 0)
-    exposure = ({(u, v): _edge_exposure(net, u, v, d, zones, avoid_radius, avoid_weight)
-                 for u, v, d in graph.edges(data=True)} if has_penalties else {})
+    # A stable additive surrogate guides candidate generation; final ranking is exact.
+    all_lengths = [max(0.001, float(d.get("length", 0.001))) for _, _, d in edges]
+    scale = max(1000.0, sum(all_lengths) / max(1, len(all_lengths)))
+    exposure = {(u, v): _edge_exposure(net, u, v, d, zones, avoid_radius, avoid_weight)
+                for u, v, d in edges}
     def proxy(u, v, data):
         length = max(0.001, float(data.get("length", 0.001)))
-        return length + alpha * exposure.get((u, v), 0.0) / max(1.0, scale)
+        return length + alpha * exposure[(u, v)] / max(1.0, scale)
 
     if candidate_limit is None:
         candidate_limit = max(30, count * 12)
