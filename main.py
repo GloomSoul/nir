@@ -135,25 +135,9 @@ class RoadNetwork:
         edge_count = max(1, self.g.number_of_edges())
         self.reference_length = max(1000.0, sum(float(d.get("length", 0.001)) for _, _, d in self.g.edges(data=True)) / edge_count)
         self.bounds = (min(p[0] for p in self.coords.values()), max(p[0] for p in self.coords.values()), min(p[1] for p in self.coords.values()), max(p[1] for p in self.coords.values()))
-        # Fit the initial viewport to the dense mapped area. A few isolated
-        # outlier nodes can otherwise shrink the whole city/region to a corner.
-        # The routing graph and its coordinates remain completely untouched.
-        lat_values = sorted(p[0] for p in self.coords.values())
-        lon_values = sorted(p[1] for p in self.coords.values())
-        def robust_limits(values):
-            n = len(values)
-            if n < 2000:
-                return values[0], values[-1]
-            trim = max(1, int(n * 0.001))
-            lo, hi = values[trim], values[-trim-1]
-            full_lo, full_hi = values[0], values[-1]
-            # Trim only genuine extreme outliers; otherwise preserve the full PBF bounds.
-            if (hi - lo) > 0 and ((lo-full_lo) > (hi-lo)*0.35 or (full_hi-hi) > (hi-lo)*0.35):
-                return lo, hi
-            return full_lo, full_hi
-        display_lat = robust_limits(lat_values)
-        display_lon = robust_limits(lon_values)
-        self.display_bounds = (display_lat[0], display_lat[1], display_lon[0], display_lon[1])
+        # Initial overview must show the complete geographic extent of the PBF.
+        # Do not percentile-trim nodes: that silently crops the map.
+        self.display_bounds = self.bounds
         # Spatial index for land-cover polygons. Large parks, lakes and forests
         # must remain discoverable across the whole viewport, not disappear because
         # their bounding box touches many grid cells.
@@ -1008,7 +992,7 @@ class App:
             key_data = (os.path.abspath(self.map_file), st.st_size, st.st_mtime_ns,
                         vw, vh, int(bool(self.show_buildings.get())),
                         int(bool(self.show_green.get())), int(bool(self.show_water.get())),
-                        "raster-v4")
+                        "raster-v5-full-extent")
             key = hashlib.sha256(repr(key_data).encode("utf-8")).hexdigest()[:24]
             folder = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()),
                                   "RouteOptimizer", "RasterCache")
@@ -1075,7 +1059,7 @@ class App:
             try:
                 with Image.open(cache_path) as cached_image:
                     bitmap = cached_image.convert("RGB")
-                if bitmap.size == (w, h):
+                if bitmap.size == (w, h) and (bitmap.getcolors(maxcolors=32) is None or len(bitmap.getcolors(maxcolors=32)) > 2):
                     self._map_photo = ImageTk.PhotoImage(bitmap, master=self.root)
                     c.create_image(0, 0, anchor="nw", image=self._map_photo, tags="map_image")
                     c.tag_lower("map_image")
@@ -1089,16 +1073,15 @@ class App:
                 try: os.remove(cache_path)
                 except OSError: pass
 
-        corners=[self.unproject(0,0),self.unproject(w,0),self.unproject(0,h),self.unproject(w,h)]
-        view=(min(q[0] for q in corners),max(q[0] for q in corners),
-              min(q[1] for q in corners),max(q[1] for q in corners))
         net=self.net
-        segments=net.visible_render_segments(view)
-        features=net.visible_features(view)
+        # First render is a complete overview of the entire PBF, not a viewport
+        # fragment selected through a spatial index. This also avoids missing
+        # grid cells / long ways at the edges of the map.
+        segments=net.render_segments
+        features=net.features
 
-        # The spatial index limits rendering to the visible geographic viewport.
-        # All road edges are retained in the visual index; routing graph is unchanged.
-        feature_budget=3000 if zoom<2.0 else 6000
+        # Draw every parsed feature in the initial overview. The worker thread
+        # keeps this work off the Tk event loop.
         enabled_buildings=bool(self.show_buildings.get())
         enabled_water=bool(self.show_water.get())
         enabled_green=bool(self.show_green.get())
@@ -1107,11 +1090,6 @@ class App:
             if kind in {"water","riverbank","lake"}:return enabled_water
             return enabled_green
         features=[item for item in features if feature_enabled(item[0])]
-        if len(features)>feature_budget:
-            # Deterministic spread through the feature list, rather than always
-            # taking the first objects in PBF order (which left blank map areas).
-            stride=len(features)/feature_budget
-            features=[features[int(i*stride)] for i in range(feature_budget)]
 
         if hasattr(self,"map_stats_label"):
             self.map_stats_label.configure(
