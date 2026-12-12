@@ -274,6 +274,12 @@ class App:
         self.street_combo=ttk.Combobox(searchbar,textvariable=self.street_query,width=34)
         self.street_combo.pack(side=LEFT,padx=2)
         ttk.Button(searchbar,text="Найти улицу",command=self.search_street).pack(side=LEFT,padx=4)
+        # Сводка карты находится вне Canvas и поэтому не перемещается вместе с картой.
+        self.map_stats_label=ttk.Label(
+            left, text="Узлов: —    Дорог: —    Масштаб: —",
+            anchor=W, padding=(8,4), relief="groove"
+        )
+        self.map_stats_label.pack(fill=X,pady=(0,5))
         self.map_viewport=ttk.Frame(left)
         self.map_viewport.pack(fill=BOTH,expand=True)
         self.canvas=Canvas(self.map_viewport,bg="#f4f6f4",highlightthickness=1,highlightbackground="#ccd4ce")
@@ -952,6 +958,8 @@ class App:
             self._map_draw_job=None
         c.delete("all")
         if not self.net:
+            if hasattr(self, "map_stats_label"):
+                self.map_stats_label.configure(text="Узлов: —    Дорог: —    Масштаб: —")
             vw=max(100,self.map_viewport.winfo_width()); vh=max(100,self.map_viewport.winfo_height())
             c.place_configure(x=0,y=0,width=vw,height=vh)
             self._surface_left=0; self._surface_top=0
@@ -988,12 +996,13 @@ class App:
             segments=segments[::stride]
         feature_budget = 0 if self.zoom < 1.25 else (900 if self.zoom < 2.5 else 2200)
         c.create_rectangle(0,0,w,h,fill="#f3f1e9",outline="",tags="base")
-        info_text=f"Узлов: {self.net.g.number_of_nodes():,}   Дорог: {len(segments):,}   Масштаб: {self.zoom:.1f}×"
-        info_x,info_y=vw/2+14,vh/2+14
-        c.create_rectangle(info_x-7,info_y-6,info_x+390,info_y+22,
-                           fill="#fffdf5",outline="#9aa89a",width=1,tags="map_info_bg")
-        c.create_text(info_x,info_y,anchor="nw",text=info_text,
-                      fill="#24352b",font=("Segoe UI",9,"bold"),tags="map_info")
+        info_text=(
+            f"Узлов: {self.net.g.number_of_nodes():,}    "
+            f"Дорог: {self.net.g.number_of_edges():,}    "
+            f"Масштаб: {self.zoom:.1f}×"
+        )
+        if hasattr(self, "map_stats_label"):
+            self.map_stats_label.configure(text=info_text)
         # Draw land cover and buildings first, roads on top. Polygon rendering is chunked too.
         palette={"building":("#d8d2c8","#c4bbae"),"water":("#a9d8ec","#79bddb"),"riverbank":("#a9d8ec","#79bddb"),"lake":("#a9d8ec","#79bddb"),"forest":("#c8dfbd","#a9c99c"),"wood":("#c8dfbd","#a9c99c"),"park":("#d7e9c8","#b7d5a8"),"garden":("#dcebcf","#bfd8b0"),"grass":("#e0ebd2","#c9ddb8"),"meadow":("#e6edcf","#d0dfb4"),"farmland":("#eee6c9","#d9cda9"),"residential":("#eee9df","#ded6c9"),"industrial":("#e8e1dc","#d3c7be"),"wetland":("#d3e6df","#b3d3c9"),"scrub":("#d9e5c9","#bfd1a8"),"heath":("#e1e7ce","#c9d4ae"),"cemetery":("#d9e5d2","#bdcfb6"),"playground":("#e8e9c7","#d4d69f"),"recreation_ground":("#dce9cc","#c2d8b2"),"nature_reserve":("#cfe2c5","#a9c99d"),"golf_course":("#d6e8c8","#b7d5a8"),"wetland":("#d3e6df","#b3d3c9")}
         def feature_enabled(kind):
