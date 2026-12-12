@@ -47,9 +47,9 @@ class OSMBuilder(osmium.SimpleHandler):
             elif t.get("waterway") in {"riverbank", "dock", "canal"}: kind = "water"
             elif t.get("landuse") in {"forest", "grass", "meadow", "farmland", "residential", "industrial", "recreation_ground", "cemetery"}: kind = t.get("landuse")
             elif t.get("leisure") in {"park", "garden", "nature_reserve", "golf_course", "playground"}: kind = t.get("leisure")
-            if kind and len(self.features) < 10000:
+            if kind:
                 pts = [self.coords.get(r) for r in refs]
-                if all(pts) and len(pts) <= 500: self.features.append((kind, pts))
+                if all(pts): self.features.append((kind, pts))
         if t.get("highway") not in HIGHWAYS or t.get("access") in {"no","private"} or t.get("motor_vehicle") in {"no","private"}: return
         road_name = t.get("name") or t.get("ref")
         if road_name and len(self.street_geometries) < 50000 and len(refs) <= 5000:
@@ -79,7 +79,7 @@ class RoadNetwork:
         cache_file = filename + ".routecache.pkl"
         try:
             st = os.stat(filename)
-            cache_key = (os.path.abspath(filename), st.st_size, st.st_mtime_ns, 4)
+            cache_key = (os.path.abspath(filename), st.st_size, st.st_mtime_ns, 5)
         except OSError:
             cache_key = None
         cached = None
@@ -122,10 +122,9 @@ class RoadNetwork:
                     except OSError:
                         pass
 
-        # Старый кэш совместим: ограничиваем только слой визуальных полигонов,
-        # не заставляя пользователя повторно разбирать большой PBF-файл.
-        self.features = [(kind, pts) for kind, pts in self.features
-                         if len(pts) <= 500][:10000]
+        # Keep every parsed polygon feature. The user needs the complete map;
+        # do not silently discard large polygons or everything after item 10,000.
+        self.features = list(self.features)
         if not self.g.number_of_edges():
             raise ValueError("В кэше или PBF не найдены подходящие дорожные сегменты.")
         self.street_names = sorted({name for name, _ in self.street_geometries}, key=str.casefold)
@@ -135,9 +134,21 @@ class RoadNetwork:
         edge_count = max(1, self.g.number_of_edges())
         self.reference_length = max(1000.0, sum(float(d.get("length", 0.001)) for _, _, d in self.g.edges(data=True)) / edge_count)
         self.bounds = (min(p[0] for p in self.coords.values()), max(p[0] for p in self.coords.values()), min(p[1] for p in self.coords.values()), max(p[1] for p in self.coords.values()))
-        # Initial overview must show the complete geographic extent of the PBF.
-        # Do not percentile-trim nodes: that silently crops the map.
-        self.display_bounds = self.bounds
+        # Fit the overview to the full road network. Use every endpoint that
+        # participates in a road edge; isolated stray nodes must not shrink the
+        # map into a tiny patch. No connected road segment is cropped.
+        road_node_ids = set()
+        for u, v in self.g.edges():
+            road_node_ids.add(u)
+            road_node_ids.add(v)
+        road_points = [self.coords[n] for n in road_node_ids if n in self.coords]
+        if road_points:
+            self.display_bounds = (
+                min(p[0] for p in road_points), max(p[0] for p in road_points),
+                min(p[1] for p in road_points), max(p[1] for p in road_points)
+            )
+        else:
+            self.display_bounds = self.bounds
         # Spatial index for land-cover polygons. Large parks, lakes and forests
         # must remain discoverable across the whole viewport, not disappear because
         # their bounding box touches many grid cells.
@@ -992,7 +1003,7 @@ class App:
             key_data = (os.path.abspath(self.map_file), st.st_size, st.st_mtime_ns,
                         vw, vh, int(bool(self.show_buildings.get())),
                         int(bool(self.show_green.get())), int(bool(self.show_water.get())),
-                        "raster-v5-full-extent")
+                        "raster-v6-cache-disabled")
             key = hashlib.sha256(repr(key_data).encode("utf-8")).hexdigest()[:24]
             folder = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()),
                                   "RouteOptimizer", "RasterCache")
@@ -1054,7 +1065,7 @@ class App:
             by=vh-(oy+(lat-a)*scale)
             return vw+(bx-vw/2)*zoom+pan_x, vh+(by-vh/2)*zoom+pan_y
 
-        cache_path = self._raster_cache_path(vw, vh) if zoom == 1.0 and pan_x == 0 and pan_y == 0 else None
+        cache_path = None  # Full-map correctness first; do not reuse partial raster cache.
         if cache_path and os.path.isfile(cache_path):
             try:
                 with Image.open(cache_path) as cached_image:
