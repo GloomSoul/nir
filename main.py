@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Offline Route Optimizer 3.2 — raster map rendering, Windows 10/11, CPython 3.11.9."""
 from __future__ import annotations
-import csv, json, math, os, sys, time, threading, pickle, shutil, uuid, queue
+import csv, json, math, os, sys, time, threading, pickle, shutil, uuid, queue, hashlib
 from nonlinear_optimizer import optimize_nonlinear, evaluate_path, generate_alternatives
 from datetime import datetime
 from tkinter import Tk, Toplevel, Canvas, StringVar, DoubleVar, IntVar, END, BOTH, LEFT, RIGHT, X, Y, W, E, N, S
@@ -135,6 +135,25 @@ class RoadNetwork:
         edge_count = max(1, self.g.number_of_edges())
         self.reference_length = max(1000.0, sum(float(d.get("length", 0.001)) for _, _, d in self.g.edges(data=True)) / edge_count)
         self.bounds = (min(p[0] for p in self.coords.values()), max(p[0] for p in self.coords.values()), min(p[1] for p in self.coords.values()), max(p[1] for p in self.coords.values()))
+        # Fit the initial viewport to the dense mapped area. A few isolated
+        # outlier nodes can otherwise shrink the whole city/region to a corner.
+        # The routing graph and its coordinates remain completely untouched.
+        lat_values = sorted(p[0] for p in self.coords.values())
+        lon_values = sorted(p[1] for p in self.coords.values())
+        def robust_limits(values):
+            n = len(values)
+            if n < 2000:
+                return values[0], values[-1]
+            trim = max(1, int(n * 0.001))
+            lo, hi = values[trim], values[-trim-1]
+            full_lo, full_hi = values[0], values[-1]
+            # Trim only genuine extreme outliers; otherwise preserve the full PBF bounds.
+            if (hi - lo) > 0 and ((lo-full_lo) > (hi-lo)*0.35 or (full_hi-hi) > (hi-lo)*0.35):
+                return lo, hi
+            return full_lo, full_hi
+        display_lat = robust_limits(lat_values)
+        display_lon = robust_limits(lon_values)
+        self.display_bounds = (display_lat[0], display_lat[1], display_lon[0], display_lon[1])
         # Spatial index for land-cover polygons. Large parks, lakes and forests
         # must remain discoverable across the whole viewport, not disappear because
         # their bounding box touches many grid cells.
@@ -707,7 +726,8 @@ class App:
 
         messagebox.showerror("Ошибка загрузки карты", error_text)
     def extents(self):
-        a,b,c,d=self.net.bounds; return a,b,c,d,max(.05,math.cos(math.radians((a+b)/2)))
+        a,b,c,d=getattr(self.net,"display_bounds",self.net.bounds)
+        return a,b,c,d,max(.05,math.cos(math.radians((a+b)/2)))
     def _on_map_viewport_configure(self, event=None):
         if not self.net:
             return
@@ -981,8 +1001,24 @@ class App:
         if sel and self.routes:
             # Меняем только толщину/выделение маршрута, не перестраивая карту.
             self.refresh_map_overlays(int(sel[0]))
+    def _raster_cache_path(self, vw, vh):
+        """Stable on-disk cache for the default full-map raster."""
+        try:
+            st = os.stat(self.map_file)
+            key_data = (os.path.abspath(self.map_file), st.st_size, st.st_mtime_ns,
+                        vw, vh, int(bool(self.show_buildings.get())),
+                        int(bool(self.show_green.get())), int(bool(self.show_water.get())),
+                        "raster-v4")
+            key = hashlib.sha256(repr(key_data).encode("utf-8")).hexdigest()[:24]
+            folder = os.path.join(os.environ.get("LOCALAPPDATA", tempfile.gettempdir()),
+                                  "RouteOptimizer", "RasterCache")
+            os.makedirs(folder, exist_ok=True)
+            return os.path.join(folder, key + ".png")
+        except Exception:
+            return None
+
     def draw_map(self,selected=0):
-        """Render the static map into one cached bitmap on a worker thread.
+        """Render map to a disk-cached raster on a worker thread.
 
         Canvas is intentionally kept almost empty: panning moves a single image
         instead of thousands of road/building items. Route/marker overlays remain
@@ -1033,6 +1069,25 @@ class App:
             bx=ox+(lon*cl-x0)*scale
             by=vh-(oy+(lat-a)*scale)
             return vw+(bx-vw/2)*zoom+pan_x, vh+(by-vh/2)*zoom+pan_y
+
+        cache_path = self._raster_cache_path(vw, vh) if zoom == 1.0 and pan_x == 0 and pan_y == 0 else None
+        if cache_path and os.path.isfile(cache_path):
+            try:
+                with Image.open(cache_path) as cached_image:
+                    bitmap = cached_image.convert("RGB")
+                if bitmap.size == (w, h):
+                    self._map_photo = ImageTk.PhotoImage(bitmap, master=self.root)
+                    c.create_image(0, 0, anchor="nw", image=self._map_photo, tags="map_image")
+                    c.tag_lower("map_image")
+                    self._render_project = map_project
+                    self._render_viewport = (vw, vh, w, h)
+                    self.refresh_map_overlays(selected, project=map_project,
+                                              viewport=(vw, vh, w, h))
+                    self.log("Растровая карта загружена из дискового кэша.")
+                    return
+            except Exception:
+                try: os.remove(cache_path)
+                except OSError: pass
 
         corners=[self.unproject(0,0),self.unproject(w,0),self.unproject(0,h),self.unproject(w,h)]
         view=(min(q[0] for q in corners),max(q[0] for q in corners),
@@ -1113,6 +1168,16 @@ class App:
                         color,width="#d2ccc1",1
                     painter.line((x1,y1,x2,y2),fill=color,width=width)
                 if not cancel.is_set():
+                    if cache_path:
+                        try:
+                            temp_path = cache_path + ".tmp.png"
+                            bitmap.save(temp_path, format="PNG", optimize=False)
+                            os.replace(temp_path, cache_path)
+                        except Exception:
+                            try:
+                                if os.path.exists(temp_path): os.remove(temp_path)
+                            except Exception:
+                                pass
                     self._render_queue.put((token,bitmap,None))
             except Exception as exc:
                 if not cancel.is_set():
