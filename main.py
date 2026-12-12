@@ -131,8 +131,13 @@ class RoadNetwork:
         self.street_names = sorted({name for name, _ in self.street_geometries}, key=str.casefold)
         self.coords = {n:(d["lat"],d["lon"]) for n,d in self.g.nodes(data=True)}
         self.ids = list(self.g.nodes)
+        self._nearest_cache = {}
+        edge_count = max(1, self.g.number_of_edges())
+        self.reference_length = max(1000.0, sum(float(d.get("length", 0.001)) for _, _, d in self.g.edges(data=True)) / edge_count)
         self.bounds = (min(p[0] for p in self.coords.values()), max(p[0] for p in self.coords.values()), min(p[1] for p in self.coords.values()), max(p[1] for p in self.coords.values()))
-        # Separate feature buckets: only polygons near the current viewport are queried.
+        # Spatial index for land-cover polygons. Large parks, lakes and forests
+        # must remain discoverable across the whole viewport, not disappear because
+        # their bounding box touches many grid cells.
         self.feature_grid = {}; self.feature_grid_size = 32
         lat0, lat1, lon0, lon1 = self.bounds
         self._feature_lat_span=max(1e-12,lat1-lat0); self._feature_lon_span=max(1e-12,lon1-lon0)
@@ -140,10 +145,16 @@ class RoadNetwork:
             ys=[p[0] for p in pts]; xs=[p[1] for p in pts]
             gx0=max(0,min(31,int((min(xs)-lon0)/self._feature_lon_span*32))); gx1=max(0,min(31,int((max(xs)-lon0)/self._feature_lon_span*32)))
             gy0=max(0,min(31,int((min(ys)-lat0)/self._feature_lat_span*32))); gy1=max(0,min(31,int((max(ys)-lat0)/self._feature_lat_span*32)))
-            # Avoid pathological huge polygons occupying every bucket.
-            if (gx1-gx0+1)*(gy1-gy0+1)>180: continue
-            for gy in range(gy0,gy1+1):
-                for gx in range(gx0,gx1+1): self.feature_grid.setdefault((gx,gy),[]).append(fi)
+            cell_count=(gx1-gx0+1)*(gy1-gy0+1)
+            if cell_count > 180:
+                # Broad-area features (large parks, forests, water bodies) are
+                # indexed coarsely instead of being dropped completely.
+                for gy in range(0,32,2):
+                    for gx in range(0,32,2):
+                        self.feature_grid.setdefault((gx,gy),[]).append(fi)
+            else:
+                for gy in range(gy0,gy1+1):
+                    for gx in range(gx0,gx1+1): self.feature_grid.setdefault((gx,gy),[]).append(fi)
         # Индекс отрисовки: дороги заранее раскладываются по географической сетке.
         # Благодаря этому при масштабировании не приходится перебирать весь граф.
         # Отдельный облегчённый индекс только для изображения карты. Граф маршрутизации
@@ -155,9 +166,8 @@ class RoadNetwork:
         self._render_lat_span = max(1e-12, lat1-lat0)
         self._render_lon_span = max(1e-12, lon1-lon0)
         seen = set()
-        # Для карты индексируем ВСЕ дорожные рёбра. Выборочная отрисовка
-        # отдельных рёбер давала видимые разрывы в непрерывных улицах.
-        # Ограничиваем поиск пространственной сеткой и рисуем только viewport.
+        # Индекс отображения строится по всем уникальным дорожным сегментам.
+        # Ограничение количества рёбер здесь приводило к пропаже улиц на карте.
         for u, v in self.g.edges():
             key = (u, v) if u < v else (v, u)
             if key in seen: continue
@@ -169,11 +179,21 @@ class RoadNetwork:
             x1 = max(0, min(23, int((max(a[1],b[1])-lon0)/self._render_lon_span*24)))
             y0 = max(0, min(23, int((min(a[0],b[0])-lat0)/self._render_lat_span*24)))
             y1 = max(0, min(23, int((max(a[0],b[0])-lat0)/self._render_lat_span*24)))
-            # Записываем сегмент во все ячейки его ограничивающего прямоугольника.
-            # Иначе длинные диагональные дороги терялись при поиске viewport.
-            for gy in range(y0, y1+1):
-                for gx in range(x0, x1+1):
-                    self.render_grid.setdefault((gx,gy), []).append(idx)
+            # Traverse the segment through grid cells. Indexing only its midpoint
+            # made long roads vanish from most of the map when panning/zooming.
+            ax=(a[1]-lon0)/self._render_lon_span*23
+            ay=(a[0]-lat0)/self._render_lat_span*23
+            bx=(b[1]-lon0)/self._render_lon_span*23
+            by=(b[0]-lat0)/self._render_lat_span*23
+            steps=max(1,int(max(abs(bx-ax),abs(by-ay))*2))
+            cells=set()
+            for step in range(steps+1):
+                t=step/steps
+                gx=max(0,min(23,int(round(ax+(bx-ax)*t))))
+                gy=max(0,min(23,int(round(ay+(by-ay)*t))))
+                cells.add((gx,gy))
+            for gx,gy in cells:
+                self.render_grid.setdefault((gx,gy), []).append(idx)
     def visible_render_segments(self, bounds):
         # bounds = (min_lat, max_lat, min_lon, max_lon)
         lat0, lat1, lon0, lon1 = self.bounds
@@ -197,7 +217,14 @@ class RoadNetwork:
         for gy in range(gy0,gy1+1):
             for gx in range(gx0,gx1+1): ids.update(self.feature_grid.get((gx,gy),()))
         return [self.features[i] for i in ids]
-    def nearest(self, p): return min(self.ids, key=lambda n: haversine(p,self.coords[n]))
+    def nearest(self, p):
+        key = (round(float(p[0]), 7), round(float(p[1]), 7))
+        cached = self._nearest_cache.get(key)
+        if cached is not None:
+            return cached
+        node = min(self.ids, key=lambda n: haversine(p, self.coords[n]))
+        self._nearest_cache[key] = node
+        return node
     def edge_cost(self, u, v, data, zones, alpha, avoid_radius, avoid_weight):
         mid = ((self.coords[u][0]+self.coords[v][0])/2,(self.coords[u][1]+self.coords[v][1])/2)
         penalty = 0.0
@@ -215,7 +242,14 @@ class RoadNetwork:
         zones = zones or []; banned = banned or set(); s,t = self.nearest(start), self.nearest(finish)
         def weight(u,v,d): return math.inf if (u,v) in banned else self.edge_cost(u,v,d,zones,alpha,avoid_radius,avoid_weight)
         heuristic = (lambda u,v: haversine(self.coords[u],self.coords[v])) if method == "astar" else None
-        path = nx.astar_path(self.g,s,t,heuristic=heuristic,weight=weight) if method == "astar" else nx.dijkstra_path(self.g,s,t,weight=weight)
+        if method == "astar":
+            path = nx.astar_path(self.g,s,t,heuristic=heuristic,weight=weight)
+        elif not zones and not avoid_radius and alpha <= 0:
+            _, path = nx.bidirectional_dijkstra(self.g, s, t, weight="length")
+        elif not zones and not avoid_radius:
+            _, path = nx.bidirectional_dijkstra(self.g, s, t, weight="length")
+        else:
+            _, path = nx.bidirectional_dijkstra(self.g, s, t, weight=weight)
         length = sum(self.g[u][v]["length"] for u,v in zip(path,path[1:]))
         objective = sum(weight(u,v,self.g[u][v]) for u,v in zip(path,path[1:]))
         return {"nodes":path,"coords":[self.coords[n] for n in path],"distance_m":length,"objective":objective,"node_count":len(path),"method":method}
@@ -266,7 +300,7 @@ class App:
         left=ttk.Frame(outer); right=ttk.Frame(outer,width=300); outer.add(left,weight=4); outer.add(right,weight=1)
         tools=ttk.Frame(left); tools.pack(fill=X,pady=(0,5))
         for label,mode in [("Выбрать начало","start"),("Выбрать финиш","finish"),("Добавить зону штрафа","zone")]: ttk.Radiobutton(tools,text=label,value=mode,variable=self.pick_mode).pack(side=LEFT,padx=4)
-        self.show_buildings=IntVar(value=0); self.show_green=IntVar(value=0); self.show_water=IntVar(value=0)
+        self.show_buildings=IntVar(value=1); self.show_green=IntVar(value=1); self.show_water=IntVar(value=0)
         ttk.Checkbutton(tools,text="Здания",variable=self.show_buildings,command=self.draw_map).pack(side=LEFT,padx=3)
         ttk.Checkbutton(tools,text="Зелень",variable=self.show_green,command=self.draw_map).pack(side=LEFT,padx=3)
         ttk.Checkbutton(tools,text="Вода",variable=self.show_water,command=self.draw_map).pack(side=LEFT,padx=3)
@@ -289,7 +323,7 @@ class App:
         self.map_stats_label.pack(fill=X,pady=(0,5))
         self.map_viewport=ttk.Frame(left)
         self.map_viewport.pack(fill=BOTH,expand=True)
-        self.canvas=Canvas(self.map_viewport,bg="#f4f6f4",highlightthickness=1,highlightbackground="#ccd4ce")
+        self.canvas=Canvas(self.map_viewport,bg="#f3f1e9",highlightthickness=1,highlightbackground="#ccd4ce")
         self.canvas.place(x=0,y=0,width=100,height=100)
         # Размер окна просмотра отслеживается отдельно от увеличенного Canvas.
         self.map_viewport.bind("<Configure>", self._on_map_viewport_configure)
@@ -875,9 +909,9 @@ class App:
                 t=time.perf_counter(); a=net.find(start_point,finish_point,"astar"); a_time=time.perf_counter()-t
                 a.update(evaluate_path(net,a["nodes"],settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"]))
                 t=time.perf_counter()
-                nonlinear,history,fw_gaps=optimize_nonlinear(net,start_point,finish_point,settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"],max_iterations=80)
+                nonlinear,history,fw_gaps=optimize_nonlinear(net,start_point,finish_point,settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"],max_iterations=10)
                 nl_time=time.perf_counter()-t
-                alts=generate_alternatives(net,start_point,finish_point,settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"],count,limit)
+                alts=generate_alternatives(net,start_point,finish_point,settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"],count,limit,candidate_limit=min(8,max(count+1,6)))
                 if limit<=0 or nonlinear["distance_m"]<=limit:
                     best_metrics=evaluate_path(net,nonlinear["nodes"],settings["zones"],settings["alpha"],settings["avoid_radius"],settings["avoid_weight"])
                     candidate={**nonlinear,**best_metrics,"method":"nonlinear_fw_route"}
@@ -1007,24 +1041,22 @@ class App:
         segments=net.visible_render_segments(view)
         features=net.visible_features(view)
 
-        # Не прореживаем дорожные сегменты: это создавало пунктирные улицы.
-        # Сетка уже ограничивает выборку текущей областью карты, а растрирование
-        # выполняется в фоновом потоке, поэтому полный viewport не блокирует UI.
-        feature_budget=0 if zoom<1.15 else (650 if zoom<2.5 else 1400)
-        if feature_budget<=0:
-            features=[]
-        else:
-            enabled_buildings=bool(self.show_buildings.get())
-            enabled_water=bool(self.show_water.get())
-            enabled_green=bool(self.show_green.get())
-            def feature_enabled(kind):
-                if kind=="building":return enabled_buildings
-                if kind in {"water","riverbank","lake"}:return enabled_water
-                return enabled_green
-            features=[item for item in features if feature_enabled(item[0])]
-            if len(features)>feature_budget:
-                stride=math.ceil(len(features)/feature_budget)
-                features=features[::stride]
+        # The spatial index limits rendering to the visible geographic viewport.
+        # All road edges are retained in the visual index; routing graph is unchanged.
+        feature_budget=3000 if zoom<2.0 else 6000
+        enabled_buildings=bool(self.show_buildings.get())
+        enabled_water=bool(self.show_water.get())
+        enabled_green=bool(self.show_green.get())
+        def feature_enabled(kind):
+            if kind=="building":return enabled_buildings
+            if kind in {"water","riverbank","lake"}:return enabled_water
+            return enabled_green
+        features=[item for item in features if feature_enabled(item[0])]
+        if len(features)>feature_budget:
+            # Deterministic spread through the feature list, rather than always
+            # taking the first objects in PBF order (which left blank map areas).
+            stride=len(features)/feature_budget
+            features=[features[int(i*stride)] for i in range(feature_budget)]
 
         if hasattr(self,"map_stats_label"):
             self.map_stats_label.configure(
@@ -1073,9 +1105,13 @@ class App:
                         color,width="#e7a36d",2
                     elif kind in {"primary","primary_link","secondary","secondary_link"}:
                         color,width="#f4c982",2
+                    elif kind in {"tertiary","tertiary_link","unclassified","residential","living_street"}:
+                        color,width="#c9c2b6",1
+                    elif kind in {"service","road","track"}:
+                        color,width="#bdb6aa",1
                     else:
-                        color,width="#ffffff",1
-                    painter.line((x1,y1,x2,y2),fill=color,width=max(2,width))
+                        color,width="#d2ccc1",1
+                    painter.line((x1,y1,x2,y2),fill=color,width=width)
                 if not cancel.is_set():
                     self._render_queue.put((token,bitmap,None))
             except Exception as exc:
