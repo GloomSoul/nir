@@ -64,8 +64,8 @@ class MapCellItem(QGraphicsItem):
             self.layers=dict(layers); self.update()
 
 class OverlayItem(QGraphicsItem):
-    def __init__(self, rect, project):
-        super().__init__(); self.rect=rect; self.project=project; self.state={}
+    def __init__(self, rect, project, streets=None):
+        super().__init__(); self.rect=rect; self.project=project; self.state={}; self.streets=streets or []
         self.setPos(rect.topLeft()); self.setCacheMode(QGraphicsItem.NoCache)
     def boundingRect(self): return QRectF(0,0,self.rect.width(),self.rect.height())
     def set_state(self,state):
@@ -75,6 +75,30 @@ class OverlayItem(QGraphicsItem):
         ox,oy=self.rect.x(),self.rect.y()
         def pt(pair):
             x,y=self.project(*pair); return QPointF(x-ox,y-oy)
+        if self.state.get("street_names", False):
+            scale=max(0.001,abs(painter.worldTransform().m11()))
+            if scale >= 0.045:
+                from PySide6.QtGui import QFontMetricsF
+                font=QFont("Segoe UI")
+                font.setPointSizeF(max(7.0,min(70.0,8.0/scale)))
+                painter.setFont(font)
+                metrics=QFontMetricsF(font)
+                occupied=set(); shown=0
+                for name,points in self.streets:
+                    if not points: continue
+                    lat,lon=points[len(points)//2]
+                    q=pt((lat,lon)); sx=q.x()*scale; sy=q.y()*scale
+                    cell=(int(sx//190),int(sy//42))
+                    if cell in occupied: continue
+                    occupied.add(cell)
+                    label=str(name).strip()
+                    if not label: continue
+                    width=metrics.horizontalAdvance(label)+12
+                    rect=QRectF(q.x()-width/2,q.y()-10/scale,width,20/scale)
+                    painter.setPen(Qt.NoPen); painter.setBrush(QColor(255,253,245,220)); painter.drawRoundedRect(rect,3/scale,3/scale)
+                    painter.setPen(QColor("#344b3b")); painter.drawText(rect,Qt.AlignCenter,label)
+                    shown+=1
+                    if shown>=70: break
         for z in self.state.get("zones",[]):
             q=pt((z["lat"],z["lon"]))
             radius=max(8,float(z.get("radius",300))*0.55)
@@ -128,7 +152,7 @@ class MapView(QGraphicsView):
         self.setFrameShape(QGraphicsView.NoFrame)
         self.cells=[]
         self._build_cells()
-        self.overlay=OverlayItem(self.scene_rect,self.project)
+        self.overlay=OverlayItem(self.scene_rect,self.project,data.get("streets",[]))
         self.scene_obj.addItem(self.overlay)
         self.setFocusPolicy(Qt.StrongFocus)
         self.timer=QTimer(self); self.timer.timeout.connect(self.sync_state); self.timer.start(300)
