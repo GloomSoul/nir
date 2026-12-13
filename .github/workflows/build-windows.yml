@@ -40,7 +40,10 @@ jobs:
       - name: Build Qt map process
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteMap --collect-all PySide6 --collect-all shiboken6 qt_map_viewer.py
+          # PyInstaller's PySide6 hook collects only the Qt modules and plugins
+          # required by qt_map_viewer.py. Avoid --collect-all: it bundles every
+          # optional Qt module, translations and resources and greatly inflates the folder.
+          python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteMap qt_map_viewer.py
           New-Item -ItemType Directory -Force dist/RouteOptimizer/RouteMap | Out-Null
           Copy-Item dist/RouteMap/* dist/RouteOptimizer/RouteMap/ -Recurse -Force
 
