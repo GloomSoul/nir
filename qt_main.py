@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QGroupBox, QFormLayout, QPlainTextEdit, QProgressBar, QAbstractItemView
 )
 
-from main import RoadNetwork
+from routing_core import RoadNetwork
 from nonlinear_optimizer import optimize_nonlinear, evaluate_path, generate_alternatives
 from qt_map_viewer import MapView
 
@@ -119,6 +119,7 @@ class RouteOptimizerWindow(QMainWindow):
         split = QSplitter(Qt.Horizontal)
         self.map_placeholder = QLabel("Откройте локальный файл карты OSM PBF"); self.map_placeholder.setAlignment(Qt.AlignCenter)
         self.map_placeholder.setStyleSheet("background:#e8eee8;border:1px solid #ccd6cf;border-radius:6px;color:#52645a;")
+        self.map_splitter = split
         split.addWidget(self.map_placeholder)
         side = QWidget(); side.setMinimumWidth(260); side.setMaximumWidth(360); sl = QVBoxLayout(side)
         pts = QGroupBox("Точки маршрута"); pl = QVBoxLayout(pts)
@@ -299,16 +300,11 @@ class RouteOptimizerWindow(QMainWindow):
             self._map_paths=(state_path,result_path,data_path); self._map_seq=0
             self._write_map_state()
             self._map_view=MapView(data_path,state_path,result_path)
-            self.map_placeholder.hide()
-            # Replace the placeholder inside its existing splitter position.
-            parent=self.map_placeholder.parentWidget()
-            lay=parent.layout()
-            # The map is the first child of the splitter; replace by inserting into splitter directly.
-            splitter=parent.findChild(QSplitter)
-            if splitter:
-                splitter.insertWidget(0,self._map_view)
-            else:
-                self.map_placeholder.setParent(None)
+            previous = self.map_splitter.widget(0)
+            self.map_splitter.replaceWidget(0, self._map_view)
+            if previous is not self._map_view:
+                previous.deleteLater()
+            self.map_placeholder = self._map_view
         except Exception as e:
             QMessageBox.critical(self,"Ошибка отображения карты",f"Карта загружена, но не удалось подготовить отображение:\n{e}")
         self._refresh_points(); self._refresh_zones(); self._refresh_report()
