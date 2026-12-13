@@ -77,28 +77,36 @@ class OverlayItem(QGraphicsItem):
             x,y=self.project(*pair); return QPointF(x-ox,y-oy)
         if self.state.get("street_names", False):
             scale=max(0.001,abs(painter.worldTransform().m11()))
-            if scale >= 0.045:
+            # Названия включаются уже на среднем масштабе; при отдалении
+            # не засоряют обзор, а при приближении показывают больше подписей.
+            if scale >= 0.018:
                 from PySide6.QtGui import QFontMetricsF
                 font=QFont("Segoe UI")
-                font.setPointSizeF(max(7.0,min(70.0,8.0/scale)))
+                font.setPointSizeF(max(7.0,min(42.0,8.5/scale)))
                 painter.setFont(font)
                 metrics=QFontMetricsF(font)
                 occupied=set(); shown=0
+                # Сначала берём подписи улиц, расположенные в видимой области.
+                visible=option.exposedRect.adjusted(-80/scale,-40/scale,80/scale,40/scale)
                 for name,points in self.streets:
                     if not points: continue
                     lat,lon=points[len(points)//2]
-                    q=pt((lat,lon)); sx=q.x()*scale; sy=q.y()*scale
-                    cell=(int(sx//190),int(sy//42))
+                    q=pt((lat,lon))
+                    if not visible.contains(q): continue
+                    sx=q.x()*scale; sy=q.y()*scale
+                    cell=(int(sx//155),int(sy//34))
                     if cell in occupied: continue
-                    occupied.add(cell)
                     label=str(name).strip()
                     if not label: continue
-                    width=metrics.horizontalAdvance(label)+12
-                    rect=QRectF(q.x()-width/2,q.y()-10/scale,width,20/scale)
-                    painter.setPen(Qt.NoPen); painter.setBrush(QColor(255,253,245,220)); painter.drawRoundedRect(rect,3/scale,3/scale)
-                    painter.setPen(QColor("#344b3b")); painter.drawText(rect,Qt.AlignCenter,label)
+                    width=metrics.horizontalAdvance(label)+16
+                    rect=QRectF(q.x()-width/2,q.y()-11/scale,width,22/scale)
+                    painter.setPen(QPen(QColor(255,255,255,235),1.5/scale))
+                    painter.setBrush(QColor(255,253,245,238))
+                    painter.drawRoundedRect(rect,4/scale,4/scale)
+                    painter.setPen(QColor("#263b30"))
+                    painter.drawText(rect,Qt.AlignCenter,label)
                     shown+=1
-                    if shown>=70: break
+                    if shown>=350: break
         for z in self.state.get("zones",[]):
             q=pt((z["lat"],z["lon"]))
             radius=max(8,float(z.get("radius",300))*0.55)
