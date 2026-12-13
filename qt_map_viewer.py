@@ -64,8 +64,8 @@ class MapCellItem(QGraphicsItem):
             self.layers=dict(layers); self.update()
 
 class OverlayItem(QGraphicsItem):
-    def __init__(self, rect, project):
-        super().__init__(); self.rect=rect; self.project=project; self.state={}
+    def __init__(self, rect, project, streets=None):
+        super().__init__(); self.rect=rect; self.project=project; self.state={}; self.streets=streets or []
         self.setPos(rect.topLeft()); self.setCacheMode(QGraphicsItem.NoCache)
     def boundingRect(self): return QRectF(0,0,self.rect.width(),self.rect.height())
     def set_state(self,state):
@@ -75,6 +75,30 @@ class OverlayItem(QGraphicsItem):
         ox,oy=self.rect.x(),self.rect.y()
         def pt(pair):
             x,y=self.project(*pair); return QPointF(x-ox,y-oy)
+        if self.state.get("street_names", False):
+            scale=max(0.001,abs(painter.worldTransform().m11()))
+            if scale >= 0.045:
+                from PySide6.QtGui import QFontMetricsF
+                font=QFont("Segoe UI")
+                font.setPointSizeF(max(7.0,min(70.0,8.0/scale)))
+                painter.setFont(font)
+                metrics=QFontMetricsF(font)
+                occupied=set(); shown=0
+                for name,points in self.streets:
+                    if not points: continue
+                    lat,lon=points[len(points)//2]
+                    q=pt((lat,lon)); sx=q.x()*scale; sy=q.y()*scale
+                    cell=(int(sx//190),int(sy//42))
+                    if cell in occupied: continue
+                    occupied.add(cell)
+                    label=str(name).strip()
+                    if not label: continue
+                    width=metrics.horizontalAdvance(label)+12
+                    rect=QRectF(q.x()-width/2,q.y()-10/scale,width,20/scale)
+                    painter.setPen(Qt.NoPen); painter.setBrush(QColor(255,253,245,220)); painter.drawRoundedRect(rect,3/scale,3/scale)
+                    painter.setPen(QColor("#344b3b")); painter.drawText(rect,Qt.AlignCenter,label)
+                    shown+=1
+                    if shown>=70: break
         for z in self.state.get("zones",[]):
             q=pt((z["lat"],z["lon"]))
             radius=max(8,float(z.get("radius",300))*0.55)
@@ -109,7 +133,7 @@ class MapView(QGraphicsView):
         super().__init__(self.scene_obj)
         self.data=data; self.state_path=state_path; self.result_path=result_path
         self.bounds=data["bounds"]; self.coords=data["coords"]
-        self.state={}; self.seq=0; self.state_mtime=0; self.last_focus_seq=0
+        self.state={}; self.seq=0; self.state_mtime=0; self.last_focus_seq=0; self.last_view_seq=0
         self.lat0,self.lat1,self.lon0,self.lon1=self.bounds
         self.lat_mid=(self.lat0+self.lat1)/2
         self.coslat=max(.05,math.cos(math.radians(self.lat_mid)))
@@ -127,8 +151,10 @@ class MapView(QGraphicsView):
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setFrameShape(QGraphicsView.NoFrame)
         self.cells=[]
-        self._build_cells()
-        self.overlay=OverlayItem(self.scene_rect,self.project)
+        self._occupied_cells=list(set(data["grid"])|set(data.get("feature_grid",{})))
+        self._cell_cursor=0
+        self._build_cells_batch()
+        self.overlay=OverlayItem(self.scene_rect,self.project,data.get("streets",[]))
         self.scene_obj.addItem(self.overlay)
         self.setFocusPolicy(Qt.StrongFocus)
         self.timer=QTimer(self); self.timer.timeout.connect(self.sync_state); self.timer.start(300)
@@ -138,23 +164,28 @@ class MapView(QGraphicsView):
         x=(lon-self.lon0)*math.pi/180*R*self.coslat
         y=(self.lat1-lat)*math.pi/180*R
         return x,y
-    def _build_cells(self):
+    def _build_cells_batch(self):
+        # Создаём элементы сцены небольшими порциями: окно остаётся отзывчивым
+        # даже при открытии больших офлайн-карт.
+        stop=min(self._cell_cursor+12,len(self._occupied_cells))
         n=self.data["grid_size"]; fgrid=self.data.get("feature_grid",{})
         grid=self.data["grid"]; features=self.data["features"]
-        b0,b1,l0,l1=self.bounds
-        latspan=max(1e-12,b1-b0); lonspan=max(1e-12,l1-l0)
         coords=self.coords; edges=self.data["edges"]
-        occupied=set(grid)|set(fgrid)
-        for gx,gy in occupied:
+        for pos in range(self._cell_cursor,stop):
+            gx,gy=self._occupied_cells[pos]
             x0=self.map_w*gx/n; x1=self.map_w*(gx+1)/n
             y0=self.map_h*(n-gy-1)/n; y1=self.map_h*(n-gy)/n
             rect=QRectF(x0,y0,x1-x0,y1-y0)
-            eids=grid.get((gx,gy),())
-            fids=fgrid.get((gx,gy),())
-            cell_edges=[edges[i] for i in eids]
-            cell_features=[features[i] for i in fids]
+            cell_edges=[edges[i] for i in grid.get((gx,gy),())]
+            cell_features=[features[i] for i in fgrid.get((gx,gy),())]
             item=MapCellItem(rect,cell_edges,cell_features,coords,self.project)
+            item.set_layers({"building":bool(self.state.get("buildings",False)),
+                             "green":bool(self.state.get("green",True)),
+                             "water":bool(self.state.get("water",True))})
             self.scene_obj.addItem(item); self.cells.append(item)
+        self._cell_cursor=stop
+        if self._cell_cursor<len(self._occupied_cells):
+            QTimer.singleShot(1,self._build_cells_batch)
     def fit_map(self):
         self.resetTransform(); self.fitInView(self.scene_rect,Qt.KeepAspectRatio)
     def sync_state(self):
@@ -168,6 +199,14 @@ class MapView(QGraphicsView):
                         "water":bool(self.state.get("water",True))}
                 for item in self.cells: item.set_layers(layers)
                 self.overlay.set_state(self.state)
+                view_seq=int(self.state.get("view_seq",0))
+                if view_seq>self.last_view_seq:
+                    action=self.state.get("view_action")
+                    if action=="fit": self.fit_map()
+                    elif action=="zoom":
+                        factor=max(0.1,min(10.0,float(self.state.get("view_factor",1.0))))
+                        self.scale(factor,factor)
+                    self.last_view_seq=view_seq
                 focus_seq=int(self.state.get("focus_seq",0))
                 focus=self.state.get("focus")
                 if focus and focus_seq>self.last_focus_seq:
@@ -205,14 +244,86 @@ class MapView(QGraphicsView):
         else: super().keyPressEvent(e)
 
 class Window(QMainWindow):
-    def __init__(self,data_path,state_path,result_path):
+    def __init__(self,data_path,state_path,result_path,parent_hwnd=None):
         super().__init__()
         with open(data_path,"rb") as f: data=pickle.load(f)
         self.setWindowTitle("Карта — моделирование оптимального маршрута")
         self.resize(1250,850)
         self.view=MapView(data,state_path,result_path); self.setCentralWidget(self.view)
         self.statusBar().showMessage("Перетаскивание — перемещение | Колесо — масштаб | 0 — вся карта")
+        self.parent_hwnd=int(parent_hwnd) if parent_hwnd else None
+        self._embed_timer=QTimer(self); self._embed_timer.timeout.connect(self._fit_host); self._embed_timer.start(250)
+    def showEvent(self,event):
+        super().showEvent(event)
+        QTimer.singleShot(0,self._attach_to_host)
+    def _attach_to_host(self):
+        if not self.parent_hwnd or sys.platform!="win32": return
+        try:
+            import ctypes
+            import ctypes.wintypes as wintypes
+
+            user32=ctypes.WinDLL("user32", use_last_error=True)
+            hwnd=wintypes.HWND(int(self.winId()))
+            parent=wintypes.HWND(self.parent_hwnd)
+
+            # Явно задаём WinAPI-типы, чтобы HWND не обрезался на 64-битной Windows.
+            user32.SetParent.argtypes=[wintypes.HWND,wintypes.HWND]
+            user32.SetParent.restype=wintypes.HWND
+            if not user32.SetParent(hwnd,parent) and ctypes.get_last_error():
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            LONG_PTR=ctypes.c_ssize_t
+            get_long=getattr(user32,"GetWindowLongPtrW",user32.GetWindowLongW)
+            set_long=getattr(user32,"SetWindowLongPtrW",user32.SetWindowLongW)
+            get_long.argtypes=[wintypes.HWND,ctypes.c_int]
+            get_long.restype=LONG_PTR
+            set_long.argtypes=[wintypes.HWND,ctypes.c_int,LONG_PTR]
+            set_long.restype=LONG_PTR
+
+            GWL_STYLE=-16
+            WS_POPUP=0x80000000
+            WS_CAPTION=0x00C00000
+            WS_THICKFRAME=0x00040000
+            WS_SYSMENU=0x00080000
+            WS_MINIMIZEBOX=0x00020000
+            WS_MAXIMIZEBOX=0x00010000
+            WS_BORDER=0x00800000
+            WS_DLGFRAME=0x00400000
+            WS_CHILD=0x40000000
+            WS_VISIBLE=0x10000000
+
+            style=int(get_long(hwnd,GWL_STYLE))
+            style &= ~(WS_POPUP|WS_CAPTION|WS_THICKFRAME|WS_SYSMENU|
+                       WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_BORDER|WS_DLGFRAME)
+            style |= WS_CHILD|WS_VISIBLE
+            set_long(hwnd,GWL_STYLE,style)
+
+            user32.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,
+                ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]
+            user32.SetWindowPos.restype=wintypes.BOOL
+            SWP_NOZORDER=0x0004
+            SWP_NOACTIVATE=0x0010
+            SWP_FRAMECHANGED=0x0020
+            SWP_SHOWWINDOW=0x0040
+            user32.SetWindowPos(hwnd,None,0,0,1,1,
+                SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_SHOWWINDOW)
+            self._fit_host()
+        except Exception as exc:
+            self.statusBar().showMessage("Не удалось встроить карту: "+str(exc))
+    def _fit_host(self):
+        if not self.parent_hwnd or sys.platform!="win32": return
+        try:
+            import ctypes
+            import ctypes.wintypes
+            if not ctypes.windll.user32.IsWindow(self.parent_hwnd):
+                self.close()
+                return
+            rect=ctypes.wintypes.RECT()
+            if ctypes.windll.user32.GetClientRect(self.parent_hwnd,ctypes.byref(rect)):
+                width=max(1,rect.right-rect.left); height=max(1,rect.bottom-rect.top)
+                ctypes.windll.user32.MoveWindow(int(self.winId()),0,0,width,height,True)
+        except Exception: pass
 def main():
-    if len(sys.argv)<4: raise SystemExit("Usage: qt_map_viewer.py data.pkl state.json result.json")
-    app=QApplication(sys.argv); w=Window(*sys.argv[1:4]); w.show(); sys.exit(app.exec())
+    if len(sys.argv)<4: raise SystemExit("Usage: qt_map_viewer.py data.pkl state.json result.json [host_hwnd]")
+    app=QApplication(sys.argv); w=Window(*sys.argv[1:4],parent_hwnd=(sys.argv[4] if len(sys.argv)>4 else None)); w.show(); sys.exit(app.exec())
 if __name__=="__main__": main()
