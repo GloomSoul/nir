@@ -151,7 +151,9 @@ class MapView(QGraphicsView):
         self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
         self.setFrameShape(QGraphicsView.NoFrame)
         self.cells=[]
-        self._build_cells()
+        self._occupied_cells=list(set(data["grid"])|set(data.get("feature_grid",{})))
+        self._cell_cursor=0
+        self._build_cells_batch()
         self.overlay=OverlayItem(self.scene_rect,self.project,data.get("streets",[]))
         self.scene_obj.addItem(self.overlay)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -162,23 +164,25 @@ class MapView(QGraphicsView):
         x=(lon-self.lon0)*math.pi/180*R*self.coslat
         y=(self.lat1-lat)*math.pi/180*R
         return x,y
-    def _build_cells(self):
+    def _build_cells_batch(self):
+        # Создаём элементы сцены небольшими порциями: окно остаётся отзывчивым
+        # даже при открытии больших офлайн-карт.
+        stop=min(self._cell_cursor+12,len(self._occupied_cells))
         n=self.data["grid_size"]; fgrid=self.data.get("feature_grid",{})
         grid=self.data["grid"]; features=self.data["features"]
-        b0,b1,l0,l1=self.bounds
-        latspan=max(1e-12,b1-b0); lonspan=max(1e-12,l1-l0)
         coords=self.coords; edges=self.data["edges"]
-        occupied=set(grid)|set(fgrid)
-        for gx,gy in occupied:
+        for pos in range(self._cell_cursor,stop):
+            gx,gy=self._occupied_cells[pos]
             x0=self.map_w*gx/n; x1=self.map_w*(gx+1)/n
             y0=self.map_h*(n-gy-1)/n; y1=self.map_h*(n-gy)/n
             rect=QRectF(x0,y0,x1-x0,y1-y0)
-            eids=grid.get((gx,gy),())
-            fids=fgrid.get((gx,gy),())
-            cell_edges=[edges[i] for i in eids]
-            cell_features=[features[i] for i in fids]
+            cell_edges=[edges[i] for i in grid.get((gx,gy),())]
+            cell_features=[features[i] for i in fgrid.get((gx,gy),())]
             item=MapCellItem(rect,cell_edges,cell_features,coords,self.project)
             self.scene_obj.addItem(item); self.cells.append(item)
+        self._cell_cursor=stop
+        if self._cell_cursor<len(self._occupied_cells):
+            QTimer.singleShot(1,self._build_cells_batch)
     def fit_map(self):
         self.resetTransform(); self.fitInView(self.scene_rect,Qt.KeepAspectRatio)
     def sync_state(self):
