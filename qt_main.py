@@ -266,14 +266,14 @@ class RouteOptimizerWindow(QMainWindow):
         # Никакого поиска по старым/предполагаемым путям.
         src=os.path.abspath(os.fspath(path))
         if not os.path.isfile(src):
-            raise FileNotFoundError(f"Выбранный файл карты больше недоступен:\\n{src}")
+            raise FileNotFoundError(f"Выбранный файл карты больше недоступен:\n{src}")
         if not src.lower().endswith((".pbf",".osm.pbf")):
             raise ValueError("Выберите файл карты OpenStreetMap формата .pbf или .osm.pbf.")
         try:
             with open(src,"rb") as stream:
                 header=stream.read(256)
         except OSError as exc:
-            raise OSError(f"Не удалось прочитать выбранный файл карты:\\n{src}\\n{exc}") from exc
+            raise OSError(f"Не удалось прочитать выбранный файл карты:\n{src}\n{exc}") from exc
         if b"OSMHeader" not in header:
             raise ValueError("Выбранный файл не является корректной картой OSM PBF.")
         folder=self._maps_directory()
@@ -291,9 +291,9 @@ class RouteOptimizerWindow(QMainWindow):
                 if os.path.exists(dest): os.remove(dest)
             except OSError:
                 pass
-            raise OSError(f"Не удалось подготовить выбранную карту для загрузки.\\nИсходный файл: {src}\\nПапка хранения: {folder}\\nПричина: {exc}") from exc
+            raise OSError(f"Не удалось подготовить выбранную карту для загрузки.\nИсходный файл: {src}\nПапка хранения: {folder}\nПричина: {exc}") from exc
         # Возвращаем реальный, проверенный путь; Windows native loader gets ASCII path if possible.
-        return self._windows_native_path(dest)
+        return dest
 
     def _load_map(self,path):
         if self.loading:return
