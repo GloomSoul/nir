@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Моделирование работы нелинейного программирования в задачах поиска оптимального маршрута."""
 from __future__ import annotations
-import csv, json, math, os, sys, time, threading, pickle, shutil, uuid
+import csv, json, math, os, sys, time, threading, pickle, shutil, uuid, subprocess, tempfile
 from nonlinear_optimizer import optimize_nonlinear, evaluate_path, generate_alternatives
 from datetime import datetime
 from tkinter import Tk, Toplevel, Canvas, StringVar, DoubleVar, IntVar, END, BOTH, LEFT, RIGHT, X, Y, W, E, N, S
@@ -227,6 +227,7 @@ class App:
         self.root=root; root.title("Моделирование работы нелинейного программирования в задачах поиска оптимального маршрута"); root.geometry("1360x860"); root.minsize(1050,700)
         self.net=None; self.map_file=""; self.start=None; self.finish=None; self.zones=[]; self.routes=[]; self.events=[]; self.comparison=[]
         self._map_draw_token=0; self._map_draw_job=None; self._map_load_token=0
+        self._qt_process=None; self._qt_paths=None; self._qt_last_seq=0; self._qt_map_enabled=True
         self.pick_mode=StringVar(value="start"); self.alpha=DoubleVar(value=1.0); self.zone_radius=DoubleVar(value=300); self.zone_weight=DoubleVar(value=3.0)
         self.avoid_radius=DoubleVar(value=0); self.avoid_weight=DoubleVar(value=10); self.max_distance=DoubleVar(value=0)
         self.route_count=IntVar(value=5); self.zoom=1.0; self.pan=(0.0,0.0); self.pan_anchor=None; self._zoom_job=None; self._calculation_running=False
@@ -259,7 +260,10 @@ class App:
         outer=ttk.Panedwindow(self.tab_map,orient="horizontal"); outer.pack(fill=BOTH,expand=True,padx=8,pady=8)
         left=ttk.Frame(outer); right=ttk.Frame(outer,width=300); outer.add(left,weight=4); outer.add(right,weight=1)
         tools=ttk.Frame(left); tools.pack(fill=X,pady=(0,5))
-        for label,mode in [("Выбрать начало","start"),("Выбрать финиш","finish"),("Добавить зону штрафа","zone")]: ttk.Radiobutton(tools,text=label,value=mode,variable=self.pick_mode).pack(side=LEFT,padx=4)
+        ttk.Button(tools,text="Открыть плавную карту (Qt)",command=self.open_qt_map).pack(side=LEFT,padx=4)
+        for label,mode in [("Выбрать начало","start"),("Выбрать финиш","finish"),("Добавить зону штрафа","zone")]:
+            ttk.Radiobutton(tools,text=label,value=mode,variable=self.pick_mode,
+                            command=self._qt_write_state).pack(side=LEFT,padx=4)
         self.show_buildings=IntVar(value=0); self.show_green=IntVar(value=0); self.show_water=IntVar(value=1)
         ttk.Checkbutton(tools,text="Здания",variable=self.show_buildings,command=self.draw_map).pack(side=LEFT,padx=3)
         ttk.Checkbutton(tools,text="Зелень",variable=self.show_green,command=self.draw_map).pack(side=LEFT,padx=3)
@@ -298,7 +302,7 @@ class App:
         ttk.Separator(right).pack(fill=X,pady=8); ttk.Label(right,text="Найденные варианты",font=("Segoe UI",11,"bold")).pack(anchor=W)
         self.route_list=ttk.Treeview(right,columns=("km","score"),show="headings",height=10); self.route_list.heading("km",text="Длина, км"); self.route_list.heading("score",text="Цель"); self.route_list.column("km",width=90); self.route_list.column("score",width=100); self.route_list.pack(fill=X,pady=5)
         self.route_list.bind("<<TreeviewSelect>>",self.select_route)
-        ttk.Label(right,text="ЛКМ: щелчок — поставить точку, удержание с движением — переместить карту. ПКМ + движение — переместить карту. Колесо — масштаб.",wraplength=270).pack(anchor=W,pady=8)
+        ttk.Label(right,text="В плавном окне карты: щелчок — поставить выбранную точку, перетаскивание — переместить карту, колесо — масштаб. Режим выбирается переключателями сверху.",wraplength=270).pack(anchor=W,pady=8)
     def _algorithm_tab(self):
         top=ttk.Frame(self.tab_alg,padding=10); top.pack(fill=X)
         ttk.Label(top,text="Сравнение выполняется для выбранных начала и финиша и текущих настроек штрафов. Нажмите кнопку, чтобы заново рассчитать все три метода.").pack(anchor=W)
@@ -821,6 +825,7 @@ class App:
         x, y = self.project(lat, lon)
         self.pan = (self.canvas.winfo_width()/2 - x, self.canvas.winfo_height()/2 - y)
         self._highlighted_street = (name, pts)
+        self._street_focus_seq = int(getattr(self,"_street_focus_seq",0)) + 1
         self.show_street_names.set(1)
         self._sync_street_button()
         self.draw_map()
@@ -956,6 +961,15 @@ class App:
             self.refresh_map_overlays(int(sel[0]))
     def draw_map(self,selected=0):
         if not hasattr(self,"canvas"): return
+        if getattr(self,"_qt_map_enabled",False):
+            self.canvas.delete("all")
+            self.canvas.create_text(
+                max(100,self.map_viewport.winfo_width())/2,
+                max(100,self.map_viewport.winfo_height())/2,
+                text="Карта открывается в отдельном окне Qt.\nНажмите «Открыть плавную карту (Qt)».",
+                fill="#52645a",font=("Segoe UI",13),justify="center")
+            self._qt_write_state()
+            return
         c=self.canvas
         # Перед перерисовкой переносим физический сдвиг окна Canvas в логическую
         # pan-позицию. Для обычного движения мыши этот код не вызывается.
@@ -1075,6 +1089,167 @@ class App:
         def draw_roads():
             if token==self._map_draw_token: draw_chunk()
         draw_features()
+    def _qt_write_state(self):
+        if not self.net:
+            return
+        if hasattr(self,"map_label"):
+            self.map_label.configure(
+                text=(f"{os.path.basename(self.map_file)} • "
+                      f"{self.net.g.number_of_nodes():,} узлов • "
+                      f"{self.net.g.number_of_edges():,} связей • "
+                      f"{len(self.net.features):,} объектов")
+            )
+        if not self._qt_paths:
+            return
+        state_path, result_path, data_path = self._qt_paths
+        highlighted=getattr(self,"_highlighted_street",None)
+        focus=None
+        if highlighted and highlighted[1]:
+            pts=highlighted[1]
+            focus=[sum(p[0] for p in pts)/len(pts),sum(p[1] for p in pts)/len(pts)]
+        payload = {
+            "pick_mode": self.pick_mode.get(),
+            "start": list(self.start) if self.start else None,
+            "finish": list(self.finish) if self.finish else None,
+            "zones": self.zones,
+            "routes": [{"coords":[list(p) for p in r.get("coords",[])]} for r in self.routes],
+            "selected_route": int(self.route_list.selection()[0]) if hasattr(self,"route_list") and self.route_list.selection() else 0,
+            "buildings": bool(self.show_buildings.get()) if hasattr(self,"show_buildings") else False,
+            "green": bool(self.show_green.get()) if hasattr(self,"show_green") else True,
+            "water": bool(self.show_water.get()) if hasattr(self,"show_water") else True,
+            "street_names": bool(self.show_street_names.get()) if hasattr(self,"show_street_names") else False,
+            "focus": focus,
+            "focus_seq": int(getattr(self,"_street_focus_seq",0)),
+            "highlight": [list(p) for p in highlighted[1]] if highlighted else [],
+        }
+        try:
+            tmp=state_path+".tmp"
+            with open(tmp,"w",encoding="utf-8") as f: json.dump(payload,f,ensure_ascii=False)
+            os.replace(tmp,state_path)
+        except OSError as exc:
+            self.log(f"Не удалось обновить состояние карты Qt: {exc}")
+
+    def open_qt_map(self):
+        if not self.net:
+            return messagebox.showwarning("Нет карты","Сначала загрузите PBF-карту.")
+        if self._qt_process is not None and self._qt_process.poll() is None:
+            self.status.set("Окно плавной карты уже открыто.")
+            return
+        try:
+            base=os.path.join(tempfile.gettempdir(),"RouteOptimizerQt")
+            os.makedirs(base,exist_ok=True)
+            data_path=os.path.join(base,"map_data.pkl")
+            state_path=os.path.join(base,"map_state.json")
+            result_path=os.path.join(base,"map_result.json")
+            # Передаём только данные отображения. Полный граф маршрутизации остаётся
+            # в главном процессе и продолжает использоваться исходными алгоритмами.
+            # Rebuild a display-only index that includes long segments in every
+            # intersected cell, preventing visible road fragments at viewport edges.
+            qgrid={}; qedges=[]
+            b0,b1,l0,l1=self.net.bounds; n=32
+            latspan=max(1e-12,b1-b0); lonspan=max(1e-12,l1-l0)
+            for u,v in self.net.render_segments:
+                qedges.append((u,v,self.net.g[u][v].get("highway","road")))
+                a,b=self.net.coords[u],self.net.coords[v]
+                gx0=max(0,min(n-1,int((min(a[1],b[1])-l0)/lonspan*n)))
+                gx1=max(0,min(n-1,int((max(a[1],b[1])-l0)/lonspan*n)))
+                gy0=max(0,min(n-1,int((min(a[0],b[0])-b0)/latspan*n)))
+                gy1=max(0,min(n-1,int((max(a[0],b[0])-b0)/latspan*n)))
+                if (gx1-gx0+1)*(gy1-gy0+1)>100:
+                    cells=[((gx0+gx1)//2,(gy0+gy1)//2)]
+                else:
+                    cells=[(gx,gy) for gy in range(gy0,gy1+1) for gx in range(gx0,gx1+1)]
+                idx=len(qedges)-1
+                for cell in cells: qgrid.setdefault(cell,[]).append(idx)
+            # Re-index polygon features to the same 32x32 cells as roads.
+            qfgrid={}
+            for fi,(kind,poly) in enumerate(self.net.features):
+                if not poly: continue
+                xs=[pt[1] for pt in poly]; ys=[pt[0] for pt in poly]
+                fx0=max(0,min(n-1,int((min(xs)-l0)/lonspan*n)))
+                fx1=max(0,min(n-1,int((max(xs)-l0)/lonspan*n)))
+                fy0=max(0,min(n-1,int((min(ys)-b0)/latspan*n)))
+                fy1=max(0,min(n-1,int((max(ys)-b0)/latspan*n)))
+                if (fx1-fx0+1)*(fy1-fy0+1)>180:
+                    continue
+                feature_cells=[(gx,gy) for gy in range(fy0,fy1+1) for gx in range(fx0,fx1+1)]
+                for cell in feature_cells: qfgrid.setdefault(cell,[]).append(fi)
+            display_ids={node for edge in qedges for node in edge[:2]}
+            display_coords={node:self.net.coords[node] for node in display_ids}
+            payload={
+                "bounds":self.net.bounds,
+                "coords":display_coords,
+                "edges":qedges,
+                "features":self.net.features,
+                "grid":qgrid,
+                "grid_size":n,
+                "feature_grid":qfgrid,
+                "streets":self.net.street_geometries[:6000],
+            }
+            tmp=data_path+".tmp"
+            with open(tmp,"wb") as f: pickle.dump(payload,f,protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp,data_path)
+            self._qt_paths=(state_path,result_path,data_path)
+            self._qt_last_seq=0
+            self._qt_write_state()
+            if os.path.exists(result_path): os.remove(result_path)
+            app_dir=(os.path.dirname(sys.executable) if getattr(sys,"frozen",False)
+                     else os.path.dirname(os.path.abspath(__file__)))
+            if getattr(sys,"frozen",False):
+                viewer=os.path.join(app_dir,"RouteMap","RouteMap.exe")
+                command=[viewer,data_path,state_path,result_path]
+            else:
+                viewer=os.path.join(app_dir,"qt_map_viewer.py")
+                command=[sys.executable,viewer,data_path,state_path,result_path]
+            if not os.path.isfile(viewer):
+                raise FileNotFoundError("Не найден модуль карты рядом с программой: "+viewer)
+            self._qt_process=subprocess.Popen(command,cwd=app_dir)
+            self.status.set("Открыто отдельное окно карты Qt. Выбор точек передаётся в маршрутизатор.")
+            self.log("Запущено окно карты Qt.")
+            self.root.after(350,self._qt_poll_result)
+        except Exception as exc:
+            self._qt_process=None
+            messagebox.showerror("Не удалось открыть карту Qt",
+                f"{exc}\n\nПроверьте установку PySide6: py -3.11 -m pip install PySide6")
+            self.log(f"Ошибка запуска карты Qt: {exc}")
+
+    def _qt_poll_result(self):
+        if not self._qt_paths:
+            return
+        state_path,result_path,data_path=self._qt_paths
+        try:
+            if os.path.isfile(result_path):
+                with open(result_path,"r",encoding="utf-8") as f: action=json.load(f)
+                seq=int(action.get("seq",0))
+                if seq>self._qt_last_seq:
+                    self._qt_last_seq=seq
+                    if action.get("action")=="pick":
+                        point=tuple(action.get("point",()))
+                        mode=action.get("mode")
+                        if len(point)==2 and self.net:
+                            if mode=="start":
+                                self.start=point; self.pick_mode.set("finish")
+                                self.routes=[]; self.comparison=[]
+                                self.status.set("Начальная точка выбрана. Выберите финиш в окне карты.")
+                            elif mode=="finish":
+                                self.finish=point; self.routes=[]; self.comparison=[]
+                                self.status.set("Конечная точка выбрана. Можно рассчитывать маршрут.")
+                            else:
+                                self.zones.append({"lat":point[0],"lon":point[1],
+                                    "radius":float(self.zone_radius.get()),
+                                    "weight":float(self.zone_weight.get())})
+                                self.refresh_zones()
+                                self.status.set("Добавлена зона нелинейного штрафа.")
+                            self.refresh_points()
+                            self._qt_write_state()
+                            self.log("Точка выбрана в окне Qt: "+str(mode))
+        except (OSError,ValueError,TypeError) as exc:
+            self.log(f"Ошибка обмена с окном карты Qt: {exc}")
+        if self._qt_process is not None and self._qt_process.poll() is None:
+            self.root.after(300,self._qt_poll_result)
+        else:
+            self._qt_process=None
+
     def _sync_street_button(self):
         if hasattr(self, "street_toggle_button"):
             self.street_toggle_button.configure(
@@ -1092,6 +1267,9 @@ class App:
     def refresh_map_overlays(self, selected=0, project=None, viewport=None):
         """Обновляет только маршрут, маркеры, зоны и подписи улиц."""
         if not getattr(self, "net", None) or not hasattr(self, "canvas"):
+            return
+        if getattr(self, "_qt_map_enabled", False):
+            self._qt_write_state()
             return
         c = self.canvas
         if project is None:

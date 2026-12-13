@@ -1,0 +1,218 @@
+# -*- coding: utf-8 -*-
+"""Cached Qt map view. The routing graph remains in the main application."""
+import sys, os, json, pickle, math
+from PySide6.QtCore import Qt, QRectF, QPointF, QTimer
+from PySide6.QtGui import QPainter, QPen, QBrush, QColor, QPainterPath, QPolygonF, QFont
+from PySide6.QtWidgets import QApplication, QMainWindow, QGraphicsView, QGraphicsScene, QGraphicsItem
+
+R=6371008.8
+PALETTE={
+ "building":"#d8d2c8","water":"#a9d8ec","riverbank":"#a9d8ec","lake":"#a9d8ec",
+ "forest":"#c8dfbd","wood":"#c8dfbd","park":"#d7e9c8","garden":"#dcebcf",
+ "grass":"#e0ebd2","meadow":"#e6edcf","farmland":"#eee6c9","residential":"#eee9df",
+ "industrial":"#e8e1dc","wetland":"#d3e6df","scrub":"#d9e5c9","heath":"#e1e7ce",
+ "cemetery":"#d9e5d2","playground":"#e8e9c7","recreation_ground":"#dce9cc",
+ "nature_reserve":"#cfe2c5","golf_course":"#d6e8c8"
+}
+ROAD_COLORS={"motorway":"#e7a36d","motorway_link":"#e7a36d","trunk":"#e7a36d","trunk_link":"#e7a36d",
+ "primary":"#f4c982","primary_link":"#f4c982","secondary":"#f4c982","secondary_link":"#f4c982"}
+
+class MapCellItem(QGraphicsItem):
+    def __init__(self, rect, edges, features, coords, project):
+        super().__init__()
+        self.rect=rect; self.setPos(rect.topLeft())
+        self.setCacheMode(QGraphicsItem.DeviceCoordinateCache)
+        self.setFlag(QGraphicsItem.ItemUsesExtendedStyleOption,True)
+        self.paths={}
+        self.feature_paths={}
+        ox,oy=rect.x(),rect.y()
+        for u,v,kind in edges:
+            a=coords.get(u); b=coords.get(v)
+            if not a or not b: continue
+            x1,y1=project(*a); x2,y2=project(*b)
+            color=ROAD_COLORS.get(kind,"#ffffff")
+            path=self.paths.setdefault(color,QPainterPath())
+            path.moveTo(x1-ox,y1-oy); path.lineTo(x2-ox,y2-oy)
+        for kind,poly in features:
+            if len(poly)<3: continue
+            path=QPainterPath()
+            pts=[project(*pt) for pt in poly]
+            path.moveTo(pts[0][0]-ox,pts[0][1]-oy)
+            for x,y in pts[1:]: path.lineTo(x-ox,y-oy)
+            path.closeSubpath()
+            self.feature_paths.setdefault(kind,[]).append(path)
+        self.layers={"building":False,"green":True,"water":True}
+    def boundingRect(self): return QRectF(0,0,self.rect.width(),self.rect.height())
+    def paint(self,painter,option,widget=None):
+        painter.save()
+        painter.setClipRect(self.boundingRect())
+        for kind,paths in self.feature_paths.items():
+            if kind=="building" and not self.layers["building"]: continue
+            if kind in {"water","riverbank","lake"} and not self.layers["water"]: continue
+            if kind not in {"building","water","riverbank","lake"} and not self.layers["green"]: continue
+            color=QColor(PALETTE.get(kind,"#e2e6dc"))
+            painter.setPen(QPen(color,0.5)); painter.setBrush(QBrush(color))
+            for path in paths: painter.drawPath(path)
+        painter.setBrush(Qt.NoBrush)
+        for color,path in self.paths.items():
+            width=2.3 if color=="#e7a36d" else (1.6 if color=="#f4c982" else 1.0)
+            painter.setPen(QPen(QColor(color),width,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
+            painter.drawPath(path)
+        painter.restore()
+    def set_layers(self,layers):
+        if self.layers!=layers:
+            self.layers=dict(layers); self.update()
+
+class OverlayItem(QGraphicsItem):
+    def __init__(self, rect, project):
+        super().__init__(); self.rect=rect; self.project=project; self.state={}
+        self.setPos(rect.topLeft()); self.setCacheMode(QGraphicsItem.NoCache)
+    def boundingRect(self): return QRectF(0,0,self.rect.width(),self.rect.height())
+    def set_state(self,state):
+        self.state=state; self.update()
+    def paint(self,painter,option,widget=None):
+        painter.save(); painter.setClipRect(self.boundingRect())
+        ox,oy=self.rect.x(),self.rect.y()
+        def pt(pair):
+            x,y=self.project(*pair); return QPointF(x-ox,y-oy)
+        for z in self.state.get("zones",[]):
+            q=pt((z["lat"],z["lon"]))
+            radius=max(8,float(z.get("radius",300))*0.55)
+            painter.setPen(QPen(QColor("#d35400"),1.5,Qt.DashLine))
+            painter.setBrush(QColor(231,126,34,45)); painter.drawEllipse(q,radius,radius)
+        highlight=self.state.get("highlight",[])
+        if len(highlight)>1:
+            path=QPainterPath(pt(highlight[0]))
+            for pair in highlight[1:]: path.lineTo(pt(pair))
+            painter.setPen(QPen(QColor("#2563eb"),5,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
+            painter.setBrush(Qt.NoBrush); painter.drawPath(path)
+        routes=self.state.get("routes",[])
+        selected=int(self.state.get("selected_route",0))
+        for i,r in enumerate(routes):
+            coords=r.get("coords",[])
+            if len(coords)<2: continue
+            path=QPainterPath(pt(coords[0]))
+            for pair in coords[1:]: path.lineTo(pt(pair))
+            painter.setPen(QPen(QColor("#1976d2" if i==selected else "#8a9aa8"),
+                                4 if i==selected else 2,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
+            painter.setBrush(Qt.NoBrush); painter.drawPath(path)
+        for key,color in (("start","#229954"),("finish","#c0392b")):
+            pair=self.state.get(key)
+            if pair:
+                q=pt(pair); painter.setPen(QPen(Qt.white,2)); painter.setBrush(QColor(color))
+                painter.drawEllipse(q,7,7)
+        painter.restore()
+
+class MapView(QGraphicsView):
+    def __init__(self,data,state_path,result_path):
+        self.scene_obj=QGraphicsScene()
+        super().__init__(self.scene_obj)
+        self.data=data; self.state_path=state_path; self.result_path=result_path
+        self.bounds=data["bounds"]; self.coords=data["coords"]
+        self.state={}; self.seq=0; self.state_mtime=0; self.last_focus_seq=0
+        self.lat0,self.lat1,self.lon0,self.lon1=self.bounds
+        self.lat_mid=(self.lat0+self.lat1)/2
+        self.coslat=max(.05,math.cos(math.radians(self.lat_mid)))
+        self.map_w=max(1,(self.lon1-self.lon0)*math.pi/180*R*self.coslat)
+        self.map_h=max(1,(self.lat1-self.lat0)*math.pi/180*R)
+        self.scene_rect=QRectF(0,0,self.map_w,self.map_h)
+        self.scene_obj.setSceneRect(self.scene_rect)
+        self.setBackgroundBrush(QBrush(QColor("#f3f1e9")))
+        self.setRenderHint(QPainter.Antialiasing,True)
+        self.setViewportUpdateMode(QGraphicsView.MinimalViewportUpdate)
+        self.setCacheMode(QGraphicsView.CacheBackground)
+        self.setOptimizationFlag(QGraphicsView.DontSavePainterState,True)
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorViewCenter)
+        self.setFrameShape(QGraphicsView.NoFrame)
+        self.cells=[]
+        self._build_cells()
+        self.overlay=OverlayItem(self.scene_rect,self.project)
+        self.scene_obj.addItem(self.overlay)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.timer=QTimer(self); self.timer.timeout.connect(self.sync_state); self.timer.start(300)
+        self.sync_state()
+        QTimer.singleShot(100,self.fit_map)
+    def project(self,lat,lon):
+        x=(lon-self.lon0)*math.pi/180*R*self.coslat
+        y=(self.lat1-lat)*math.pi/180*R
+        return x,y
+    def _build_cells(self):
+        n=self.data["grid_size"]; fgrid=self.data.get("feature_grid",{})
+        grid=self.data["grid"]; features=self.data["features"]
+        b0,b1,l0,l1=self.bounds
+        latspan=max(1e-12,b1-b0); lonspan=max(1e-12,l1-l0)
+        coords=self.coords; edges=self.data["edges"]
+        occupied=set(grid)|set(fgrid)
+        for gx,gy in occupied:
+            x0=self.map_w*gx/n; x1=self.map_w*(gx+1)/n
+            y0=self.map_h*(n-gy-1)/n; y1=self.map_h*(n-gy)/n
+            rect=QRectF(x0,y0,x1-x0,y1-y0)
+            eids=grid.get((gx,gy),())
+            fids=fgrid.get((gx,gy),())
+            cell_edges=[edges[i] for i in eids]
+            cell_features=[features[i] for i in fids]
+            item=MapCellItem(rect,cell_edges,cell_features,coords,self.project)
+            self.scene_obj.addItem(item); self.cells.append(item)
+    def fit_map(self):
+        self.resetTransform(); self.fitInView(self.scene_rect,Qt.KeepAspectRatio)
+    def sync_state(self):
+        try:
+            mt=os.path.getmtime(self.state_path)
+            if mt!=self.state_mtime:
+                with open(self.state_path,"r",encoding="utf-8") as f: self.state=json.load(f)
+                self.state_mtime=mt
+                layers={"building":bool(self.state.get("buildings",False)),
+                        "green":bool(self.state.get("green",True)),
+                        "water":bool(self.state.get("water",True))}
+                for item in self.cells: item.set_layers(layers)
+                self.overlay.set_state(self.state)
+                focus_seq=int(self.state.get("focus_seq",0))
+                focus=self.state.get("focus")
+                if focus and focus_seq>self.last_focus_seq:
+                    self.centerOn(*self.project(*focus))
+                    self.scale(2.2,2.2)
+                    self.last_focus_seq=focus_seq
+        except (OSError,ValueError): pass
+    def write_action(self,mode,point):
+        self.seq+=1
+        tmp=self.result_path+".tmp"
+        with open(tmp,"w",encoding="utf-8") as f:
+            json.dump({"seq":self.seq,"action":"pick","mode":mode,"point":point},f)
+        os.replace(tmp,self.result_path)
+    def wheelEvent(self,e):
+        factor=1.22 if e.angleDelta().y()>0 else 1/1.22
+        self.scale(factor,factor)
+    def mousePressEvent(self,e):
+        self._press_pos=e.position().toPoint()
+        super().mousePressEvent(e)
+    def mouseReleaseEvent(self,e):
+        super().mouseReleaseEvent(e)
+        if e.button()==Qt.LeftButton and hasattr(self,"_press_pos"):
+            pos=e.position().toPoint()
+            if (pos-self._press_pos).manhattanLength()<5:
+                scene_pt=self.mapToScene(pos)
+                x=scene_pt.x(); y=scene_pt.y()
+                lat=self.lat1-y/(R*math.pi/180)
+                lon=self.lon0+x/(R*math.pi/180*self.coslat)
+                mode=self.state.get("pick_mode","start")
+                self.write_action(mode,(lat,lon))
+    def keyPressEvent(self,e):
+        if e.key()==Qt.Key_Plus: self.scale(1.22,1.22)
+        elif e.key()==Qt.Key_Minus: self.scale(1/1.22,1/1.22)
+        elif e.key()==Qt.Key_0: self.fit_map()
+        else: super().keyPressEvent(e)
+
+class Window(QMainWindow):
+    def __init__(self,data_path,state_path,result_path):
+        super().__init__()
+        with open(data_path,"rb") as f: data=pickle.load(f)
+        self.setWindowTitle("Карта — моделирование оптимального маршрута")
+        self.resize(1250,850)
+        self.view=MapView(data,state_path,result_path); self.setCentralWidget(self.view)
+        self.statusBar().showMessage("Перетаскивание — перемещение | Колесо — масштаб | 0 — вся карта")
+def main():
+    if len(sys.argv)<4: raise SystemExit("Usage: qt_map_viewer.py data.pkl state.json result.json")
+    app=QApplication(sys.argv); w=Window(*sys.argv[1:4]); w.show(); sys.exit(app.exec())
+if __name__=="__main__": main()
