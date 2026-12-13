@@ -101,6 +101,10 @@ class OSMBuilder(osmium.SimpleHandler):
                     candidates.append((area,ring))
                 # OSM coastline: land left, sea right.
                 sea_ring=min(candidates,key=lambda item:item[0])[1]
+                if len(sea_ring)>450:
+                    stride=math.ceil(len(sea_ring)/450)
+                    sea_ring=sea_ring[::stride]
+                    if sea_ring[-1]!=sea_ring[0]:sea_ring.append(sea_ring[0])
                 if len(sea_ring)>=4:self.features.append(("sea",sea_ring))
         for refs, oneway, kind in self.ways:
             refs = [r for r in refs if r in self.coords]
