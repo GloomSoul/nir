@@ -229,14 +229,53 @@ class Window(QMainWindow):
         if not self.parent_hwnd or sys.platform!="win32": return
         try:
             import ctypes
-            user32=ctypes.windll.user32
-            hwnd=int(self.winId())
-            user32.SetParent(hwnd,self.parent_hwnd)
+            import ctypes.wintypes as wintypes
+
+            user32=ctypes.WinDLL("user32", use_last_error=True)
+            hwnd=wintypes.HWND(int(self.winId()))
+            parent=wintypes.HWND(self.parent_hwnd)
+
+            # Явно задаём WinAPI-типы, чтобы HWND не обрезался на 64-битной Windows.
+            user32.SetParent.argtypes=[wintypes.HWND,wintypes.HWND]
+            user32.SetParent.restype=wintypes.HWND
+            if not user32.SetParent(hwnd,parent) and ctypes.get_last_error():
+                raise ctypes.WinError(ctypes.get_last_error())
+
+            LONG_PTR=ctypes.c_ssize_t
             get_long=getattr(user32,"GetWindowLongPtrW",user32.GetWindowLongW)
             set_long=getattr(user32,"SetWindowLongPtrW",user32.SetWindowLongW)
-            style=get_long(hwnd,-16)
-            style=(style & ~0x80000000) | 0x40000000 | 0x10000000
-            set_long(hwnd,-16,style)
+            get_long.argtypes=[wintypes.HWND,ctypes.c_int]
+            get_long.restype=LONG_PTR
+            set_long.argtypes=[wintypes.HWND,ctypes.c_int,LONG_PTR]
+            set_long.restype=LONG_PTR
+
+            GWL_STYLE=-16
+            WS_POPUP=0x80000000
+            WS_CAPTION=0x00C00000
+            WS_THICKFRAME=0x00040000
+            WS_SYSMENU=0x00080000
+            WS_MINIMIZEBOX=0x00020000
+            WS_MAXIMIZEBOX=0x00010000
+            WS_BORDER=0x00800000
+            WS_DLGFRAME=0x00400000
+            WS_CHILD=0x40000000
+            WS_VISIBLE=0x10000000
+
+            style=int(get_long(hwnd,GWL_STYLE))
+            style &= ~(WS_POPUP|WS_CAPTION|WS_THICKFRAME|WS_SYSMENU|
+                       WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_BORDER|WS_DLGFRAME)
+            style |= WS_CHILD|WS_VISIBLE
+            set_long(hwnd,GWL_STYLE,style)
+
+            user32.SetWindowPos.argtypes=[wintypes.HWND,wintypes.HWND,
+                ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]
+            user32.SetWindowPos.restype=wintypes.BOOL
+            SWP_NOZORDER=0x0004
+            SWP_NOACTIVATE=0x0010
+            SWP_FRAMECHANGED=0x0020
+            SWP_SHOWWINDOW=0x0040
+            user32.SetWindowPos(hwnd,None,0,0,1,1,
+                SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_SHOWWINDOW)
             self._fit_host()
         except Exception as exc:
             self.statusBar().showMessage("Не удалось встроить карту: "+str(exc))
