@@ -179,6 +179,9 @@ class MapView(QGraphicsView):
             cell_edges=[edges[i] for i in grid.get((gx,gy),())]
             cell_features=[features[i] for i in fgrid.get((gx,gy),())]
             item=MapCellItem(rect,cell_edges,cell_features,coords,self.project)
+            item.set_layers({"building":bool(self.state.get("buildings",False)),
+                             "green":bool(self.state.get("green",True)),
+                             "water":bool(self.state.get("water",True))})
             self.scene_obj.addItem(item); self.cells.append(item)
         self._cell_cursor=stop
         if self._cell_cursor<len(self._occupied_cells):
