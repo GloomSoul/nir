@@ -33,15 +33,22 @@ jobs:
       - name: Test nonlinear optimizer
         run: python -m unittest -v
 
-      - name: Build onedir application
-        run: >-
-          python -m PyInstaller --noconfirm --clean --windowed --onedir
-          --name RouteOptimizer --collect-all osmium main.py
+      - name: Build main application
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteOptimizer --collect-all osmium main.py
+      - name: Build Qt map process
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteMap --collect-all PySide6 --collect-all shiboken6 qt_map_viewer.py
+          New-Item -ItemType Directory -Force dist/RouteOptimizer/RouteMap | Out-Null
+          Copy-Item dist/RouteMap/* dist/RouteOptimizer/RouteMap/ -Recurse -Force
 
       - name: Add release notes
         shell: pwsh
         run: |
           Copy-Item README_RU.md dist/RouteOptimizer/README_RU.md
+          Copy-Item qt_map_viewer.py dist/RouteOptimizer/qt_map_viewer.py
           Copy-Item CHANGELOG_3.0.txt dist/RouteOptimizer/CHANGELOG_3.0.txt
 
       - name: Upload Windows folder
