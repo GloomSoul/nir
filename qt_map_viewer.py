@@ -117,14 +117,44 @@ class OverlayItem(QGraphicsItem):
             if len(coords)<2: continue
             path=QPainterPath(pt(coords[0]))
             for pair in coords[1:]: path.lineTo(pt(pair))
-            painter.setPen(QPen(QColor("#1976d2" if i==selected else "#8a9aa8"),
-                                4 if i==selected else 2,Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin))
-            painter.setBrush(Qt.NoBrush); painter.drawPath(path)
-        for key,color in (("start","#229954"),("finish","#c0392b")):
+            # Контрастная белая обводка отделяет маршрут от любых цветов карты.
+            # Cosmetic pens сохраняют толщину в экранных пикселях при любом зуме.
+            selected_route=(i==selected)
+            color=QColor("#075bd8" if selected_route else "#e36b16")
+            halo=QPen(QColor(255,255,255,235),11 if selected_route else 8,
+                      Qt.SolidLine,Qt.RoundCap,Qt.RoundJoin)
+            halo.setCosmetic(True)
+            painter.setPen(halo); painter.setBrush(Qt.NoBrush); painter.drawPath(path)
+            line=QPen(color,7 if selected_route else 4.5,
+                      Qt.SolidLine if selected_route else Qt.DashLine,
+                      Qt.RoundCap,Qt.RoundJoin)
+            line.setCosmetic(True)
+            painter.setPen(line); painter.drawPath(path)
+        # Большие контрастные маркеры А и Б с буквами внутри.
+        # Радиус задаётся в экранных пикселях и не зависит от масштаба карты.
+        scale=max(0.001,abs(painter.worldTransform().m11()))
+        marker_radius=14.0/scale
+        outer_radius=18.0/scale
+        font=QFont("Segoe UI")
+        font.setBold(True)
+        font.setPointSizeF(9.0/scale)
+        painter.setFont(font)
+        for key,color,label in (("start","#168447","A"),("finish","#c0392b","Б")):
             pair=self.state.get(key)
             if pair:
-                q=pt(pair); painter.setPen(QPen(Qt.white,2)); painter.setBrush(QColor(color))
-                painter.drawEllipse(q,7,7)
+                q=pt(pair)
+                outer=QPen(QColor("#ffffff"),3)
+                outer.setCosmetic(True)
+                painter.setPen(outer); painter.setBrush(QColor("#ffffff"))
+                painter.drawEllipse(q,outer_radius,outer_radius)
+                inner=QPen(QColor("#ffffff"),2)
+                inner.setCosmetic(True)
+                painter.setPen(inner); painter.setBrush(QColor(color))
+                painter.drawEllipse(q,marker_radius,marker_radius)
+                painter.setPen(QPen(QColor("#ffffff")))
+                label_rect=QRectF(q.x()-marker_radius,q.y()-marker_radius,
+                                  marker_radius*2,marker_radius*2)
+                painter.drawText(label_rect,Qt.AlignCenter,label)
         painter.restore()
 
 class MapView(QGraphicsView):
