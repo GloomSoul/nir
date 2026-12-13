@@ -235,6 +235,7 @@ class App:
         self._buffer_view_w=0; self._buffer_view_h=0
         self._surface_left=0; self._surface_top=0
         self._viewport_resize_job=None
+        self._pan_rebuild_job=None
         self._style(); self._build_ui(); self.log("Программа запущена.")
     def _style(self):
         st=ttk.Style();
@@ -731,6 +732,10 @@ class App:
         self._zoom_job=None
         self.draw_map()
     def pan_start(self, e, select_on_click=True):
+        if self._pan_rebuild_job is not None:
+            try: self.root.after_cancel(self._pan_rebuild_job)
+            except Exception: pass
+            self._pan_rebuild_job = None
         # Запоминаем экранную позицию мыши и самого Canvas. Во время движения
         # перемещается только окно Canvas — количество объектов карты не влияет
         # на частоту кадров.
@@ -779,7 +784,17 @@ class App:
                 self._surface_top > -0.15*vh or self._surface_top < -0.85*vh
             )
             if near_edge:
-                self.draw_map()
+                # Не запускаем тяжёлую отрисовку сразу после отпускания мыши:
+                # пользователь может быстро начать следующий сдвиг.
+                if self._pan_rebuild_job is not None:
+                    try: self.root.after_cancel(self._pan_rebuild_job)
+                    except Exception: pass
+                self._pan_rebuild_job = self.root.after(280, self._finish_pan_rebuild)
+
+    def _finish_pan_rebuild(self):
+        self._pan_rebuild_job = None
+        if self.net:
+            self.draw_map()
 
     def fit_map(self):
         self._center_map_surface()
@@ -996,12 +1011,15 @@ class App:
                 segments = segments[::stride]
         feature_budget = 0 if self.zoom < 1.25 else (900 if self.zoom < 2.5 else 2200)
         c.create_rectangle(0,0,w,h,fill="#f3f1e9",outline="",tags="base")
-        info_text=f"Узлов: {self.net.g.number_of_nodes():,}   Дорог: {len(segments):,}   Масштаб: {self.zoom:.1f}×"
-        info_x,info_y=vw/2+14,vh/2+14
-        c.create_rectangle(info_x-7,info_y-6,info_x+390,info_y+22,
-                           fill="#fffdf5",outline="#9aa89a",width=1,tags="map_info_bg")
-        c.create_text(info_x,info_y,anchor="nw",text=info_text,
-                      fill="#24352b",font=("Segoe UI",9,"bold"),tags="map_info")
+        # Сводная информация отображается в верхней панели, а не поверх карты.
+        if hasattr(self, "map_label"):
+            self.map_label.configure(
+                text=(f"{os.path.basename(self.map_file)} • "
+                      f"{self.net.g.number_of_nodes():,} узлов • "
+                      f"{self.net.g.number_of_edges():,} связей • "
+                      f"{len(self.net.features):,} объектов • "
+                      f"масштаб {self.zoom:.1f}×")
+            )
         # Draw land cover and buildings first, roads on top. Polygon rendering is chunked too.
         palette={"building":("#d8d2c8","#c4bbae"),"water":("#a9d8ec","#79bddb"),"riverbank":("#a9d8ec","#79bddb"),"lake":("#a9d8ec","#79bddb"),"forest":("#c8dfbd","#a9c99c"),"wood":("#c8dfbd","#a9c99c"),"park":("#d7e9c8","#b7d5a8"),"garden":("#dcebcf","#bfd8b0"),"grass":("#e0ebd2","#c9ddb8"),"meadow":("#e6edcf","#d0dfb4"),"farmland":("#eee6c9","#d9cda9"),"residential":("#eee9df","#ded6c9"),"industrial":("#e8e1dc","#d3c7be"),"wetland":("#d3e6df","#b3d3c9"),"scrub":("#d9e5c9","#bfd1a8"),"heath":("#e1e7ce","#c9d4ae"),"cemetery":("#d9e5d2","#bdcfb6"),"playground":("#e8e9c7","#d4d69f"),"recreation_ground":("#dce9cc","#c2d8b2"),"nature_reserve":("#cfe2c5","#a9c99d"),"golf_course":("#d6e8c8","#b7d5a8"),"wetland":("#d3e6df","#b3d3c9")}
         def feature_enabled(kind):
