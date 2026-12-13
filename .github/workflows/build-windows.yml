@@ -36,6 +36,9 @@ jobs:
       - name: Compile Python sources
         run: python -m compileall -q qt_main.py routing_core.py qt_map_viewer.py nonlinear_optimizer.py
 
+      - name: Import unified application modules
+        run: python -c "import qt_main, routing_core, qt_map_viewer; print('Qt application modules imported successfully')"
+
       - name: Build unified Qt application
         run: |
           python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteOptimizer --collect-all osmium qt_main.py
