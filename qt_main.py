@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Единое настольное приложение Route Optimizer на PySide6."""
 from __future__ import annotations
-import os, sys, csv, json, math, time, shutil, tempfile, threading, uuid, pickle
+import os, sys, csv, json, math, time, shutil, tempfile, threading, uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -269,7 +269,6 @@ class RouteOptimizerWindow(QMainWindow):
             gx=max(0,min(n-1,int((lon-l0)/lonspan*n))); gy=max(0,min(n-1,int((lat-b0)/latspan*n)))
             return gx,gy
         for u,v,d in net.g.edges(data=True):
-            if len(edges)>=220000:break
             a,b=net.coords[u],net.coords[v]; idx=len(edges); edges.append((u,v,d.get("highway","road")))
             x0,y0=cell(*a); x1,y1=cell(*b)
             # Растеризуем сегмент по сетке, чтобы длинные дороги не обрывались на границах ячеек.
@@ -296,9 +295,8 @@ class RouteOptimizerWindow(QMainWindow):
         self.map_name.setText(f"{os.path.basename(path)}  •  {net.g.number_of_nodes():,} узлов")
         try:
             tmp=tempfile.mkdtemp(prefix="routeoptimizer_map_")
-            data_path=os.path.join(tmp,"display.pkl"); state_path=os.path.join(tmp,"state.json"); result_path=os.path.join(tmp,"result.json")
-            with open(data_path,"wb") as f:pickle.dump(display_data,f,pickle.HIGHEST_PROTOCOL)
-            self._map_paths=(state_path,result_path,data_path); self._map_seq=0; self._last_pick_seq=0
+            state_path=os.path.join(tmp,"state.json"); result_path=os.path.join(tmp,"result.json")
+            self._map_paths=(state_path,result_path,""); self._map_seq=0; self._last_pick_seq=0
             self._write_map_state()
             self._map_view=MapView(display_data,state_path,result_path)
             previous = self.map_splitter.widget(0)
