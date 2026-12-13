@@ -74,7 +74,7 @@ class RoadNetwork:
         cache_file = filename + ".routecache.pkl"
         try:
             st = os.stat(filename)
-            cache_key = (os.path.abspath(filename), st.st_size, st.st_mtime_ns, 4)
+            cache_key = (os.path.abspath(filename), st.st_size, st.st_mtime_ns, 5)
         except OSError:
             cache_key = None
         cached = None
