@@ -33,25 +33,17 @@ jobs:
       - name: Test nonlinear optimizer
         run: python -m unittest -v
 
-      - name: Build main application
-        shell: pwsh
-        run: |
-          python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteOptimizer --collect-all osmium main.py
-      - name: Build Qt map process
-        shell: pwsh
-        run: |
-          # PyInstaller's PySide6 hook collects only the Qt modules and plugins
-          # required by qt_map_viewer.py. Avoid --collect-all: it bundles every
-          # optional Qt module, translations and resources and greatly inflates the folder.
-          python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteMap qt_map_viewer.py
-          New-Item -ItemType Directory -Force dist/RouteOptimizer/RouteMap | Out-Null
-          Copy-Item dist/RouteMap/* dist/RouteOptimizer/RouteMap/ -Recurse -Force
+      - name: Compile Python sources
+        run: python -m compileall -q qt_main.py routing_core.py qt_map_viewer.py nonlinear_optimizer.py
 
-      - name: Add release notes
+      - name: Build unified Qt application
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteOptimizer --collect-all osmium qt_main.py
+
+      - name: Add documentation
         shell: pwsh
         run: |
           Copy-Item README_RU.md dist/RouteOptimizer/README_RU.md
-          Copy-Item qt_map_viewer.py dist/RouteOptimizer/qt_map_viewer.py
           Copy-Item CHANGELOG_3.0.txt dist/RouteOptimizer/CHANGELOG_3.0.txt
 
       - name: Upload Windows folder
