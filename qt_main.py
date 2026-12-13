@@ -281,7 +281,6 @@ class RouteOptimizerWindow(QMainWindow):
             if len(poly)<3:continue
             xs=[p[1] for p in poly]; ys=[p[0] for p in poly]
             x0,y0=cell(min(ys),min(xs)); x1,y1=cell(max(ys),max(xs))
-            if (x1-x0+1)*(y1-y0+1)>180:continue
             for gy in range(y0,y1+1):
                 for gx in range(x0,x1+1):fgrid.setdefault((gx,gy),[]).append(i)
         used={n for edge in edges for n in edge[:2]}
