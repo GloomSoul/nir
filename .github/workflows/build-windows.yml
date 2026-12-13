@@ -39,6 +39,12 @@ jobs:
       - name: Import unified application modules
         run: python -c "import qt_main, routing_core, qt_map_viewer; print('Qt application modules imported successfully')"
 
+      - name: Smoke-test unified Qt window
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          python -c "from PySide6.QtWidgets import QApplication; from qt_main import RouteOptimizerWindow; app=QApplication([]); window=RouteOptimizerWindow(); assert window.tabs.count() == 5; window.close(); print('Unified Qt window smoke test passed')"
+
       - name: Build unified Qt application
         run: |
           python -m PyInstaller --noconfirm --clean --windowed --onedir --name RouteOptimizer --collect-all osmium qt_main.py
