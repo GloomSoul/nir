@@ -244,6 +244,10 @@ class Window(QMainWindow):
         if not self.parent_hwnd or sys.platform!="win32": return
         try:
             import ctypes
+            import ctypes.wintypes
+            if not ctypes.windll.user32.IsWindow(self.parent_hwnd):
+                self.close()
+                return
             rect=ctypes.wintypes.RECT()
             if ctypes.windll.user32.GetClientRect(self.parent_hwnd,ctypes.byref(rect)):
                 width=max(1,rect.right-rect.left); height=max(1,rect.bottom-rect.top)
