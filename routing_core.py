@@ -25,7 +25,7 @@ class OSMBuilder(osmium.SimpleHandler):
     """Reads routable roads plus closed-way land-cover features from local OSM PBF."""
     def __init__(self):
         super().__init__()
-        self.coords = {}; self.ways = []; self.features = []; self.graph = nx.DiGraph()
+        self.coords = {}; self.ways = []; self.features = []; self.coastlines = []; self.graph = nx.DiGraph()
         self.street_geometries = []
     def node(self, n):
         if n.location.valid(): self.coords[n.id] = (n.location.lat, n.location.lon)
@@ -35,6 +35,9 @@ class OSMBuilder(osmium.SimpleHandler):
         if len(refs) < 2: return
         # Collect common closed-way polygons. Relation-only multipolygons are not
         # assembled here; this keeps memory and parsing time predictable.
+        if t.get("natural") == "coastline":
+            pts = [self.coords.get(r) for r in refs]
+            if len(pts) >= 2 and all(pts): self.coastlines.append(pts)
         if refs[0] == refs[-1] and len(refs) >= 4:
             kind = None
             if t.get("building") and t.get("building") != "no": kind = "building"
@@ -53,6 +56,52 @@ class OSMBuilder(osmium.SimpleHandler):
                 self.street_geometries.append((road_name, pts))
         if len(refs) > 1: self.ways.append((refs, t.get("oneway","no"), t.get("highway","road")))
     def finish(self):
+        # Собираем морские полигоны из береговых линий, обрезанных рамкой PBF.
+        if self.coastlines and self.coords:
+            lats=[p[0] for p in self.coords.values()]
+            lons=[p[1] for p in self.coords.values()]
+            south,north,west,east=min(lats),max(lats),min(lons),max(lons)
+            width,height=max(east-west,1e-12),max(north-south,1e-12)
+            perimeter=2*(width+height)
+            def boundary_t(p):
+                lat,lon=p
+                opts=[(abs(lat-south),max(0.0,min(width,lon-west))),
+                      (abs(lon-east),width+max(0.0,min(height,lat-south))),
+                      (abs(lat-north),width+height+max(0.0,min(width,east-lon))),
+                      (abs(lon-west),2*width+height+max(0.0,min(height,north-lat)))]
+                return min(opts,key=lambda x:x[0])[1] % perimeter
+            def boundary_point(t):
+                t%=perimeter
+                if t<=width:return (south,west+t)
+                t-=width
+                if t<=height:return (south+t,east)
+                t-=height
+                if t<=width:return (north,east-t)
+                t-=width
+                return (north-t,west)
+            def boundary_arc(t0,t1,direction):
+                step=direction*min(0.02,perimeter/300)
+                pts=[]; t=t0
+                while (t1-t)*direction>1e-9 and len(pts)<1000:
+                    pts.append(boundary_point(t)); t+=step
+                pts.append(boundary_point(t1))
+                return pts
+            tol=max(width,height)*0.015
+            for coast in self.coastlines:
+                if len(coast)<2:continue
+                start,end=coast[0],coast[-1]
+                near_start=min(abs(start[0]-south),abs(start[0]-north),abs(start[1]-west),abs(start[1]-east))
+                near_end=min(abs(end[0]-south),abs(end[0]-north),abs(end[1]-west),abs(end[1]-east))
+                if near_start>tol or near_end>tol:continue
+                ts,te=boundary_t(start),boundary_t(end)
+                candidates=[]
+                for direction in (1,-1):
+                    ring=list(coast)+boundary_arc(te,ts,direction)
+                    area=sum(ring[i][1]*ring[i+1][0]-ring[i+1][1]*ring[i][0] for i in range(len(ring)-1))
+                    candidates.append((area,ring))
+                # OSM coastline: land left, sea right.
+                sea_ring=min(candidates,key=lambda item:item[0])[1]
+                if len(sea_ring)>=4:self.features.append(("sea",sea_ring))
         for refs, oneway, kind in self.ways:
             refs = [r for r in refs if r in self.coords]
             for a,b in zip(refs, refs[1:]):
@@ -74,7 +123,7 @@ class RoadNetwork:
         cache_file = filename + ".routecache.pkl"
         try:
             st = os.stat(filename)
-            cache_key = (os.path.abspath(filename), st.st_size, st.st_mtime_ns, 5)
+            cache_key = (os.path.abspath(filename), st.st_size, st.st_mtime_ns, 6)
         except OSError:
             cache_key = None
         cached = None
