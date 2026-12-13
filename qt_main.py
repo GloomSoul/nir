@@ -194,8 +194,35 @@ class RouteOptimizerWindow(QMainWindow):
         if hasattr(self,"statusBar"): self.statusBar().showMessage(str(message),8000)
 
     def _maps_directory(self):
-        base=os.environ.get("LOCALAPPDATA") or str(Path.home())
-        folder=os.path.join(base,"RouteOptimizer","Maps"); os.makedirs(folder,exist_ok=True); return folder
+        # Единая постоянная папка. Для Windows возвращаем короткий DOS-путь,
+        # чтобы нативный OSM/PyOsmium загрузчик не спотыкался о Unicode в имени профиля.
+        base=os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+        folder=os.path.join(base,"RouteOptimizer","Maps")
+        os.makedirs(folder,exist_ok=True)
+        return self._windows_native_path(folder)
+
+    @staticmethod
+    def _windows_native_path(path):
+        path=os.path.abspath(os.fspath(path))
+        if os.name!="nt" or path.isascii():
+            return path
+        try:
+            import ctypes
+            get_short=ctypes.windll.kernel32.GetShortPathNameW
+            get_short.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_uint]
+            get_short.restype=ctypes.c_uint
+            size=get_short(path,None,0)
+            if size:
+                buf=ctypes.create_unicode_buffer(size+1)
+                if get_short(path,buf,len(buf)) and buf.value and buf.value.isascii():
+                    return buf.value
+        except Exception:
+            pass
+        # Fallback: staging folder directly under the system drive (ASCII path).
+        drive=os.environ.get("SystemDrive","C:")
+        fallback=os.path.join(drive+os.sep,"RouteOptimizerMaps")
+        os.makedirs(fallback,exist_ok=True)
+        return fallback
 
     def show_map_library(self):
         from PySide6.QtWidgets import QDialog, QDialogButtonBox
@@ -235,31 +262,56 @@ class RouteOptimizerWindow(QMainWindow):
         if p:self._load_map(p)
 
     def _prepare_map(self,path):
-        src=os.path.abspath(path)
-        if not os.path.isfile(src):raise FileNotFoundError(src)
-        if not src.lower().endswith(".pbf"):raise ValueError("Нужен файл .osm.pbf или .pbf")
-        with open(src,"rb") as f:header=f.read(128)
-        if b"OSMHeader" not in header:raise ValueError("Файл не похож на корректную карту OSM PBF.")
-        folder=self._maps_directory()
+        # Берём ровно тот файл, который пользователь выбрал в диалоге.
+        # Никакого поиска по старым/предполагаемым путям.
+        src=os.path.abspath(os.fspath(path))
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"Выбранный файл карты больше недоступен:\\n{src}")
+        if not src.lower().endswith((".pbf",".osm.pbf")):
+            raise ValueError("Выберите файл карты OpenStreetMap формата .pbf или .osm.pbf.")
         try:
-            if os.path.commonpath([os.path.realpath(src),os.path.realpath(folder)])==os.path.realpath(folder) and src.isascii():return src
-        except ValueError:pass
+            with open(src,"rb") as stream:
+                header=stream.read(256)
+        except OSError as exc:
+            raise OSError(f"Не удалось прочитать выбранный файл карты:\\n{src}\\n{exc}") from exc
+        if b"OSMHeader" not in header:
+            raise ValueError("Выбранный файл не является корректной картой OSM PBF.")
+        folder=self._maps_directory()
         suffix=".osm.pbf" if src.lower().endswith(".osm.pbf") else ".pbf"
         dest=os.path.join(folder,f"map_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}{suffix}")
-        shutil.copy2(src,dest)
-        if os.path.getsize(src)!=os.path.getsize(dest):raise IOError("Проверка копирования карты не пройдена.")
-        return dest
+        try:
+            shutil.copyfile(src,dest)
+            if not os.path.isfile(dest) or os.path.getsize(src)!=os.path.getsize(dest):
+                raise IOError("Копия карты не прошла проверку размера.")
+            with open(dest,"rb") as stream:
+                if b"OSMHeader" not in stream.read(256):
+                    raise IOError("Копия карты повреждена или не читается.")
+        except Exception as exc:
+            try:
+                if os.path.exists(dest): os.remove(dest)
+            except OSError:
+                pass
+            raise OSError(f"Не удалось подготовить выбранную карту для загрузки.\\nИсходный файл: {src}\\nПапка хранения: {folder}\\nПричина: {exc}") from exc
+        # Возвращаем реальный, проверенный путь; Windows native loader gets ASCII path if possible.
+        return self._windows_native_path(dest)
 
     def _load_map(self,path):
         if self.loading:return
-        self.loading=True; self.open_btn.setEnabled(False); self.statusBar().showMessage("Загрузка карты и построение дорожного графа…")
-        self._load_started=time.perf_counter()
+        self.loading=True
+        self.open_btn.setEnabled(False)
+        self.statusBar().showMessage("Загрузка выбранной карты…")
+        started=time.perf_counter()
+        selected_path=os.path.abspath(os.fspath(path))
         def worker():
             try:
-                actual=self._prepare_map(path); net=RoadNetwork(actual)
+                actual=self._prepare_map(selected_path)
+                if not os.path.isfile(actual):
+                    raise FileNotFoundError(f"Подготовленная карта не найдена: {actual}")
+                net=RoadNetwork(actual)
                 display_data=self._build_display_data(net)
-                self.signals.loaded.emit(net,display_data,actual,time.perf_counter()-self._load_started)
-            except Exception as e:self.signals.failed.emit(str(e))
+                self.signals.loaded.emit(net,display_data,actual,time.perf_counter()-started)
+            except Exception as e:
+                self.signals.failed.emit(f"{type(e).__name__}: {e}")
         threading.Thread(target=worker,daemon=True,name="MapLoader").start()
 
     def _build_display_data(self,net):
