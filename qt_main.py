@@ -22,7 +22,7 @@ from qt_map_viewer import MapView
 APP_TITLE = "Моделирование работы нелинейного программирования в задачах поиска оптимального маршрута"
 
 class Signals(QObject):
-    loaded = Signal(object, str, float)
+    loaded = Signal(object, object, str, float)
     failed = Signal(str)
     calculated = Signal(object, float)
     calc_failed = Signal(str)
@@ -257,7 +257,8 @@ class RouteOptimizerWindow(QMainWindow):
         def worker():
             try:
                 actual=self._prepare_map(path); net=RoadNetwork(actual)
-                self.signals.loaded.emit(net,actual,time.perf_counter()-self._load_started)
+                display_data=self._build_display_data(net)
+                self.signals.loaded.emit(net,display_data,actual,time.perf_counter()-self._load_started)
             except Exception as e:self.signals.failed.emit(str(e))
         threading.Thread(target=worker,daemon=True,name="MapLoader").start()
 
@@ -288,7 +289,7 @@ class RouteOptimizerWindow(QMainWindow):
         return {"bounds":net.bounds,"coords":{node:net.coords[node] for node in used},"edges":edges,
                 "features":features,"grid":grid,"grid_size":n,"feature_grid":fgrid,"streets":net.street_geometries[:12000]}
 
-    def _map_loaded(self,net,path,elapsed):
+    def _map_loaded(self,net,display_data,path,elapsed):
         self.loading=False; self.open_btn.setEnabled(True); self.net=net; self.map_file=path
         self.start=self.finish=None; self.zones=[]; self.routes=[]; self.comparison=[]
         self.street_combo.clear(); self.street_combo.addItems(net.street_names[:12000])
@@ -296,9 +297,8 @@ class RouteOptimizerWindow(QMainWindow):
         try:
             tmp=tempfile.mkdtemp(prefix="routeoptimizer_map_")
             data_path=os.path.join(tmp,"display.pkl"); state_path=os.path.join(tmp,"state.json"); result_path=os.path.join(tmp,"result.json")
-            display_data=self._build_display_data(net)
             with open(data_path,"wb") as f:pickle.dump(display_data,f,pickle.HIGHEST_PROTOCOL)
-            self._map_paths=(state_path,result_path,data_path); self._map_seq=0
+            self._map_paths=(state_path,result_path,data_path); self._map_seq=0; self._last_pick_seq=0
             self._write_map_state()
             self._map_view=MapView(display_data,state_path,result_path)
             previous = self.map_splitter.widget(0)
