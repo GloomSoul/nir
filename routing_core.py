@@ -120,7 +120,7 @@ class RoadNetwork:
         # Старый кэш совместим: ограничиваем только слой визуальных полигонов,
         # не заставляя пользователя повторно разбирать большой PBF-файл.
         self.features = [(kind, pts) for kind, pts in self.features
-                         if len(pts) <= 500][:16000]
+                         if len(pts) <= 500][:50000]
         if not self.g.number_of_edges():
             raise ValueError("В кэше или PBF не найдены подходящие дорожные сегменты.")
         self.street_names = sorted({name for name, _ in self.street_geometries}, key=str.casefold)
