@@ -36,7 +36,7 @@ jobs:
       - name: Build onedir application
         run: >-
           python -m PyInstaller --noconfirm --clean --windowed --onedir
-          --name RouteOptimizer --collect-all osmium --collect-all PIL main.py
+          --name RouteOptimizer --collect-all osmium main.py
 
       - name: Add release notes
         shell: pwsh
