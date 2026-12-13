@@ -42,7 +42,7 @@ class OSMBuilder(osmium.SimpleHandler):
             elif t.get("waterway") in {"riverbank", "dock", "canal"}: kind = "water"
             elif t.get("landuse") in {"forest", "grass", "meadow", "farmland", "residential", "industrial", "recreation_ground", "cemetery"}: kind = t.get("landuse")
             elif t.get("leisure") in {"park", "garden", "nature_reserve", "golf_course", "playground"}: kind = t.get("leisure")
-            if kind and len(self.features) < 16000:
+            if kind and len(self.features) < 50000:
                 pts = [self.coords.get(r) for r in refs]
                 if all(pts) and len(pts) <= 500: self.features.append((kind, pts))
         if t.get("highway") not in HIGHWAYS or t.get("access") in {"no","private"} or t.get("motor_vehicle") in {"no","private"}: return
