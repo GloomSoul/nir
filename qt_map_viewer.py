@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QGraphicsView, QGraphic
 
 R=6371008.8
 PALETTE={
- "building":"#d8d2c8","water":"#a9d8ec","riverbank":"#a9d8ec","lake":"#a9d8ec",
+ "building":"#d8d2c8","sea":"#78c9e8","water":"#a9d8ec","riverbank":"#a9d8ec","lake":"#a9d8ec",
  "forest":"#c8dfbd","wood":"#c8dfbd","park":"#d7e9c8","garden":"#dcebcf",
  "grass":"#e0ebd2","meadow":"#e6edcf","farmland":"#eee6c9","residential":"#eee9df",
  "industrial":"#e8e1dc","wetland":"#d3e6df","scrub":"#d9e5c9","heath":"#e1e7ce",
@@ -48,8 +48,8 @@ class MapCellItem(QGraphicsItem):
         painter.setClipRect(self.boundingRect())
         for kind,paths in self.feature_paths.items():
             if kind=="building" and not self.layers["building"]: continue
-            if kind in {"water","riverbank","lake"} and not self.layers["water"]: continue
-            if kind not in {"building","water","riverbank","lake"} and not self.layers["green"]: continue
+            if kind in {"sea","water","riverbank","lake"} and not self.layers["water"]: continue
+            if kind not in {"building","sea","water","riverbank","lake"} and not self.layers["green"]: continue
             color=QColor(PALETTE.get(kind,"#e2e6dc"))
             painter.setPen(QPen(color,0.5)); painter.setBrush(QBrush(color))
             for path in paths: painter.drawPath(path)
