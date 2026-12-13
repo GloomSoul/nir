@@ -228,6 +228,7 @@ class App:
         self.net=None; self.map_file=""; self.start=None; self.finish=None; self.zones=[]; self.routes=[]; self.events=[]; self.comparison=[]
         self._map_draw_token=0; self._map_draw_job=None; self._map_load_token=0
         self._qt_process=None; self._qt_paths=None; self._qt_last_seq=0; self._qt_map_enabled=True
+        self._qt_view_seq=0; self._qt_view_action=""; self._qt_view_factor=1.0
         self.pick_mode=StringVar(value="start"); self.alpha=DoubleVar(value=1.0); self.zone_radius=DoubleVar(value=300); self.zone_weight=DoubleVar(value=3.0)
         self.avoid_radius=DoubleVar(value=0); self.avoid_weight=DoubleVar(value=10); self.max_distance=DoubleVar(value=0)
         self.route_count=IntVar(value=5); self.zoom=1.0; self.pan=(0.0,0.0); self.pan_anchor=None; self._zoom_job=None; self._calculation_running=False
@@ -260,7 +261,7 @@ class App:
         outer=ttk.Panedwindow(self.tab_map,orient="horizontal"); outer.pack(fill=BOTH,expand=True,padx=8,pady=8)
         left=ttk.Frame(outer); right=ttk.Frame(outer,width=300); outer.add(left,weight=4); outer.add(right,weight=1)
         tools=ttk.Frame(left); tools.pack(fill=X,pady=(0,5))
-        ttk.Button(tools,text="Открыть плавную карту (Qt)",command=self.open_qt_map).pack(side=LEFT,padx=4)
+        ttk.Button(tools,text="Показать карту здесь",command=self.open_qt_map).pack(side=LEFT,padx=4)
         for label,mode in [("Выбрать начало","start"),("Выбрать финиш","finish"),("Добавить зону штрафа","zone")]:
             ttk.Radiobutton(tools,text=label,value=mode,variable=self.pick_mode,
                             command=self._qt_write_state).pack(side=LEFT,padx=4)
@@ -722,6 +723,9 @@ class App:
 
     def zoom_at(self,factor,x=None,y=None):
         if not self.net:return
+        if getattr(self,"_qt_map_enabled",False):
+            self._qt_send_view_action("zoom", factor)
+            return
         w,h=self.canvas.winfo_width(),self.canvas.winfo_height()
         x=w/2 if x is None else x; y=h/2 if y is None else y
         old=self.zoom; new=max(.12,min(100.0,old*factor)); px,py=self.pan
@@ -801,6 +805,9 @@ class App:
             self.draw_map()
 
     def fit_map(self):
+        if getattr(self,"_qt_map_enabled",False):
+            self._qt_send_view_action("fit")
+            return
         self._center_map_surface()
         self.zoom=1
         self.pan=(0,0)
@@ -966,7 +973,7 @@ class App:
             self.canvas.create_text(
                 max(100,self.map_viewport.winfo_width())/2,
                 max(100,self.map_viewport.winfo_height())/2,
-                text="Карта открывается в отдельном окне Qt.\nНажмите «Открыть плавную карту (Qt)».",
+                text="Нажмите «Показать карту здесь», чтобы открыть карту в этой вкладке.",
                 fill="#52645a",font=("Segoe UI",13),justify="center")
             self._qt_write_state()
             return
@@ -1121,6 +1128,9 @@ class App:
             "focus": focus,
             "focus_seq": int(getattr(self,"_street_focus_seq",0)),
             "highlight": [list(p) for p in highlighted[1]] if highlighted else [],
+            "view_seq": int(self._qt_view_seq),
+            "view_action": self._qt_view_action,
+            "view_factor": float(self._qt_view_factor),
         }
         try:
             tmp=state_path+".tmp"
@@ -1128,6 +1138,14 @@ class App:
             os.replace(tmp,state_path)
         except OSError as exc:
             self.log(f"Не удалось обновить состояние карты Qt: {exc}")
+
+    def _qt_send_view_action(self, action, factor=1.0):
+        if not self._qt_paths:
+            return
+        self._qt_view_seq += 1
+        self._qt_view_action = action
+        self._qt_view_factor = float(factor)
+        self._qt_write_state()
 
     def open_qt_map(self):
         if not self.net:
@@ -1195,17 +1213,19 @@ class App:
             if os.path.exists(result_path): os.remove(result_path)
             app_dir=(os.path.dirname(sys.executable) if getattr(sys,"frozen",False)
                      else os.path.dirname(os.path.abspath(__file__)))
+            self.map_viewport.update_idletasks()
+            host_hwnd = str(int(self.map_viewport.winfo_id()))
             if getattr(sys,"frozen",False):
                 viewer=os.path.join(app_dir,"RouteMap","RouteMap.exe")
-                command=[viewer,data_path,state_path,result_path]
+                command=[viewer,data_path,state_path,result_path,host_hwnd]
             else:
                 viewer=os.path.join(app_dir,"qt_map_viewer.py")
-                command=[sys.executable,viewer,data_path,state_path,result_path]
+                command=[sys.executable,viewer,data_path,state_path,result_path,host_hwnd]
             if not os.path.isfile(viewer):
                 raise FileNotFoundError("Не найден модуль карты рядом с программой: "+viewer)
             self._qt_process=subprocess.Popen(command,cwd=app_dir)
-            self.status.set("Открыто отдельное окно карты Qt. Выбор точек передаётся в маршрутизатор.")
-            self.log("Запущено окно карты Qt.")
+            self.status.set("Карта встроена во вкладку. Перетаскивание и масштабирование выполняются прямо здесь.")
+            self.log("Запущен встроенный просмотр карты Qt.")
             self.root.after(350,self._qt_poll_result)
         except Exception as exc:
             self._qt_process=None

@@ -109,7 +109,7 @@ class MapView(QGraphicsView):
         super().__init__(self.scene_obj)
         self.data=data; self.state_path=state_path; self.result_path=result_path
         self.bounds=data["bounds"]; self.coords=data["coords"]
-        self.state={}; self.seq=0; self.state_mtime=0; self.last_focus_seq=0
+        self.state={}; self.seq=0; self.state_mtime=0; self.last_focus_seq=0; self.last_view_seq=0
         self.lat0,self.lat1,self.lon0,self.lon1=self.bounds
         self.lat_mid=(self.lat0+self.lat1)/2
         self.coslat=max(.05,math.cos(math.radians(self.lat_mid)))
@@ -168,6 +168,14 @@ class MapView(QGraphicsView):
                         "water":bool(self.state.get("water",True))}
                 for item in self.cells: item.set_layers(layers)
                 self.overlay.set_state(self.state)
+                view_seq=int(self.state.get("view_seq",0))
+                if view_seq>self.last_view_seq:
+                    action=self.state.get("view_action")
+                    if action=="fit": self.fit_map()
+                    elif action=="zoom":
+                        factor=max(0.1,min(10.0,float(self.state.get("view_factor",1.0))))
+                        self.scale(factor,factor)
+                    self.last_view_seq=view_seq
                 focus_seq=int(self.state.get("focus_seq",0))
                 focus=self.state.get("focus")
                 if focus and focus_seq>self.last_focus_seq:
@@ -205,14 +213,47 @@ class MapView(QGraphicsView):
         else: super().keyPressEvent(e)
 
 class Window(QMainWindow):
-    def __init__(self,data_path,state_path,result_path):
+    def __init__(self,data_path,state_path,result_path,parent_hwnd=None):
         super().__init__()
         with open(data_path,"rb") as f: data=pickle.load(f)
         self.setWindowTitle("Карта — моделирование оптимального маршрута")
         self.resize(1250,850)
         self.view=MapView(data,state_path,result_path); self.setCentralWidget(self.view)
         self.statusBar().showMessage("Перетаскивание — перемещение | Колесо — масштаб | 0 — вся карта")
+        self.parent_hwnd=int(parent_hwnd) if parent_hwnd else None
+        self._embed_timer=QTimer(self); self._embed_timer.timeout.connect(self._fit_host); self._embed_timer.start(250)
+    def showEvent(self,event):
+        super().showEvent(event)
+        QTimer.singleShot(0,self._attach_to_host)
+    def _attach_to_host(self):
+        if not self.parent_hwnd or sys.platform!="win32": return
+        try:
+            import ctypes
+            user32=ctypes.windll.user32
+            hwnd=int(self.winId())
+            user32.SetParent(hwnd,self.parent_hwnd)
+            get_long=getattr(user32,"GetWindowLongPtrW",user32.GetWindowLongW)
+            set_long=getattr(user32,"SetWindowLongPtrW",user32.SetWindowLongW)
+            style=get_long(hwnd,-16)
+            style=(style & ~0x80000000) | 0x40000000 | 0x10000000
+            set_long(hwnd,-16,style)
+            self._fit_host()
+        except Exception as exc:
+            self.statusBar().showMessage("Не удалось встроить карту: "+str(exc))
+    def _fit_host(self):
+        if not self.parent_hwnd or sys.platform!="win32": return
+        try:
+            import ctypes
+            import ctypes.wintypes
+            if not ctypes.windll.user32.IsWindow(self.parent_hwnd):
+                self.close()
+                return
+            rect=ctypes.wintypes.RECT()
+            if ctypes.windll.user32.GetClientRect(self.parent_hwnd,ctypes.byref(rect)):
+                width=max(1,rect.right-rect.left); height=max(1,rect.bottom-rect.top)
+                ctypes.windll.user32.MoveWindow(int(self.winId()),0,0,width,height,True)
+        except Exception: pass
 def main():
-    if len(sys.argv)<4: raise SystemExit("Usage: qt_map_viewer.py data.pkl state.json result.json")
-    app=QApplication(sys.argv); w=Window(*sys.argv[1:4]); w.show(); sys.exit(app.exec())
+    if len(sys.argv)<4: raise SystemExit("Usage: qt_map_viewer.py data.pkl state.json result.json [host_hwnd]")
+    app=QApplication(sys.argv); w=Window(*sys.argv[1:4],parent_hwnd=(sys.argv[4] if len(sys.argv)>4 else None)); w.show(); sys.exit(app.exec())
 if __name__=="__main__": main()
