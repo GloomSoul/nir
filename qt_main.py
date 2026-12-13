@@ -296,10 +296,11 @@ class RouteOptimizerWindow(QMainWindow):
         try:
             tmp=tempfile.mkdtemp(prefix="routeoptimizer_map_")
             data_path=os.path.join(tmp,"display.pkl"); state_path=os.path.join(tmp,"state.json"); result_path=os.path.join(tmp,"result.json")
-            with open(data_path,"wb") as f:pickle.dump(self._build_display_data(net),f,pickle.HIGHEST_PROTOCOL)
+            display_data=self._build_display_data(net)
+            with open(data_path,"wb") as f:pickle.dump(display_data,f,pickle.HIGHEST_PROTOCOL)
             self._map_paths=(state_path,result_path,data_path); self._map_seq=0
             self._write_map_state()
-            self._map_view=MapView(data_path,state_path,result_path)
+            self._map_view=MapView(display_data,state_path,result_path)
             previous = self.map_splitter.widget(0)
             self.map_splitter.replaceWidget(0, self._map_view)
             if previous is not self._map_view:
